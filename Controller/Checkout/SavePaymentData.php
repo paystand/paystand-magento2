@@ -13,10 +13,11 @@ use PayStand\PayStandMagento\Helper\PreauthStore;
 use PayStand\PayStandMagento\Helper\CaptureSnapshot;
 use PayStand\PayStandMagento\Helper\QuoteShipping;
 use PayStand\PayStandMagento\Model\Config\Source\PaymentStatus;
+use PayStand\PayStandMagento\Model\PreauthVerifier;
 use Magento\Quote\Api\CartRepositoryInterface;
 use Magento\Framework\App\Config\ScopeConfigInterface;
 use Magento\Store\Model\ScopeInterface;
-use Magento\Framework\Webapi\Response;
+use Magento\Framework\Webapi\Exception as WebapiException;
 
 /**
  * Saves the Paystand payment result on the quote: paystand_adjustment (negative for a
@@ -48,6 +49,9 @@ class SavePaymentData extends Action
 
     /** @var PreauthStore */
     protected $preauthStore;
+
+    /** @var PreauthVerifier */
+    protected $preauthVerifier;
 
     /** @var ScopeConfigInterface */
     protected $scopeConfig;
@@ -108,7 +112,8 @@ class SavePaymentData extends Action
         QuoteShipping $quoteShipping,
         ScopeConfigInterface $scopeConfig,
         CaptureSnapshot $captureSnapshot,
-        PreauthStore $preauthStore
+        PreauthStore $preauthStore,
+        PreauthVerifier $preauthVerifier
     ) {
         $this->logger = $logger;
         $this->resultJsonFactory = $resultJsonFactory;
@@ -119,7 +124,39 @@ class SavePaymentData extends Action
         $this->scopeConfig = $scopeConfig;
         $this->captureSnapshot = $captureSnapshot;
         $this->preauthStore = $preauthStore;
+        $this->preauthVerifier = $preauthVerifier;
         parent::__construct($context);
+    }
+
+    /**
+     * Stores only a hold that Paystand confirms for this quote.
+     *
+     * @param \Magento\Framework\Controller\Result\Json $result
+     * @param \Magento\Quote\Model\Quote $quote
+     */
+    private function saveHold($result, $quote, string $preauthId)
+    {
+        $hold = $this->preauthVerifier->verifiedHold($quote, $preauthId);
+        if ($hold === null) {
+            $this->logger->warning('SAVEPAYMENTDATA >>>>>> Refused a hold that Paystand did not confirm', [
+                'quote_id' => (int) $quote->getId()
+            ]);
+            return $result->setHttpResponseCode(WebapiException::HTTP_BAD_REQUEST)->setData([
+                'success' => false,
+                'error' => [
+                    'code' => 'PREAUTH_NOT_VERIFIED',
+                    'message' => 'Could not confirm the authorization'
+                ]
+            ]);
+        }
+
+        $this->preauthStore->applyRecord($quote, $hold);
+        $this->preauthStore->persistQuote($quote);
+
+        return $result->setData([
+            'success' => true,
+            'hold' => true
+        ]);
     }
 
     /**
@@ -137,7 +174,7 @@ class SavePaymentData extends Action
 
         if (!$data) {
             $this->logger->error('SAVEPAYMENTDATA >>>>>> Invalid JSON received');
-            return $result->setHttpResponseCode(Response::HTTP_BAD_REQUEST)->setData([
+            return $result->setHttpResponseCode(WebapiException::HTTP_BAD_REQUEST)->setData([
                 'success' => false,
                 'error' => [
                     'code' => 'INVALID_JSON',
@@ -161,7 +198,7 @@ class SavePaymentData extends Action
 
         if (!$payerId || !$quoteIdIncoming) {
             $this->logger->error('SAVEPAYMENTDATA >>>>>> Missing payerId or quote');
-            return $result->setHttpResponseCode(Response::HTTP_BAD_REQUEST)->setData([
+            return $result->setHttpResponseCode(WebapiException::HTTP_BAD_REQUEST)->setData([
                 'success' => false,
                 'error' => [
                     'code' => 'MISSING_REQUIRED_DATA',
@@ -185,7 +222,7 @@ class SavePaymentData extends Action
                 } catch (\Exception $e) {
                     // CloudLogger failure — silently ignored to protect payment flow
                 }
-                return $result->setHttpResponseCode(Response::HTTP_FORBIDDEN)->setData([
+                return $result->setHttpResponseCode(WebapiException::HTTP_FORBIDDEN)->setData([
                     'success' => false,
                     'error' => [
                         'code' => 'QUOTE_ACCESS_DENIED',
@@ -196,12 +233,7 @@ class SavePaymentData extends Action
             $realQuoteId = (int)$quote->getId();
 
             if (!empty($data['preauthId'])) {
-                $this->preauthStore->applyHold($quote, $data);
-                $this->preauthStore->persistQuote($quote);
-                return $result->setData([
-                    'success' => true,
-                    'hold' => true
-                ]);
+                return $this->saveHold($result, $quote, (string) $data['preauthId']);
             }
 
             // Before the payment id lands: clearing checks for one.
@@ -385,7 +417,7 @@ class SavePaymentData extends Action
             } catch (\Exception $e) {
                 // CloudLogger failure — silently ignored to protect payment flow
             }
-            return $result->setHttpResponseCode(Response::HTTP_INTERNAL_ERROR)->setData([
+            return $result->setHttpResponseCode(WebapiException::HTTP_INTERNAL_ERROR)->setData([
                 'success' => false,
                 'error' => [
                     'code' => 'QUOTE_SAVE_ERROR',

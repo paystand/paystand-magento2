@@ -25,6 +25,7 @@ class CaptureTest extends TestCase
 {
     private const ORDER_ID = 42;
     private const PREAUTH_ID = 'preauth-1';
+    private const STORE_ID = 3;
 
     /** @var Capture */
     private $controller;
@@ -46,6 +47,7 @@ class CaptureTest extends TestCase
         $this->written = null;
         $this->order = new DataObject([
             'id' => self::ORDER_ID,
+            'store_id' => self::STORE_ID,
             'paystand_preauth_id' => self::PREAUTH_ID,
             'paystand_preauth_status' => 'authorized',
             'paystand_preauth_amount' => '10.00',
@@ -92,11 +94,11 @@ class CaptureTest extends TestCase
         $this->assertNull($this->written);
     }
 
-    public function testCaptureSendsTheFullRemainingAmount(): void
+    public function testCaptureSendsTheFullRemainingAmountWithTheOrderStore(): void
     {
         $this->api->expects($this->once())
             ->method('post')
-            ->with('/preAuths/' . self::PREAUTH_ID . '/capture', ['amount' => '10.00'])
+            ->with('/preAuths/' . self::PREAUTH_ID . '/capture', ['amount' => '10.00'], self::STORE_ID)
             ->willReturn($this->rejection());
 
         $this->controller->execute();

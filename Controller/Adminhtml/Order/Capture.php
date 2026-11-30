@@ -4,12 +4,13 @@ declare(strict_types=1);
 namespace PayStand\PayStandMagento\Controller\Adminhtml\Order;
 
 use Magento\Backend\App\Action;
+use Magento\Framework\App\Action\HttpPostActionInterface;
 use Magento\Sales\Api\OrderRepositoryInterface;
 use PayStand\PayStandMagento\Helper\PaystandApi;
 use PayStand\PayStandMagento\Helper\PreauthStore;
 use PayStand\PayStandMagento\Model\PreauthCaptureGuard;
 
-class Capture extends Action
+class Capture extends Action implements HttpPostActionInterface
 {
     public const ADMIN_RESOURCE = 'Magento_Sales::capture';
 
@@ -62,9 +63,11 @@ class Capture extends Action
             }
 
             // One call only: a rejection is shown and not retried.
-            $result = $this->api->post('/preAuths/' . rawurlencode($preauthId) . '/capture', [
-                'amount' => $remaining
-            ]);
+            $result = $this->api->post(
+                '/preAuths/' . rawurlencode($preauthId) . '/capture',
+                ['amount' => $remaining],
+                $order->getStoreId()
+            );
             if (!$result['ok']) {
                 $this->messageManager->addErrorMessage($result['error']);
                 return $redirect;

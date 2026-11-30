@@ -5,59 +5,66 @@ namespace PayStand\PayStandMagento\Helper;
 
 use Magento\Framework\App\Config\ScopeConfigInterface;
 use Magento\Store\Model\ScopeInterface;
+use Psr\Log\LoggerInterface;
 
 /**
- * Client-credentials calls for the admin hold panel.
+ * Client-credentials calls to Paystand with the credentials of one store.
  */
 class PaystandApi
 {
     private const CONFIG_CLIENT_ID = 'payment/paystandmagento/client_id';
     private const CONFIG_CLIENT_SECRET = 'payment/paystandmagento/client_secret';
-    private const CONFIG_SANDBOX = 'payment/paystandmagento/sandbox';
+    private const CONFIG_USE_SANDBOX = 'payment/paystandmagento/use_sandbox';
+    private const BASE_URL = 'https://api.paystand.com/v3';
+    private const SANDBOX_BASE_URL = 'https://api.paystand.co/v3';
+    private const CONNECT_TIMEOUT_SECONDS = 10;
+    private const TIMEOUT_SECONDS = 30;
 
     /**
      * @var ScopeConfigInterface
      */
     private $scopeConfig;
 
-    public function __construct(ScopeConfigInterface $scopeConfig)
+    /**
+     * @var LoggerInterface
+     */
+    private $logger;
+
+    public function __construct(ScopeConfigInterface $scopeConfig, LoggerInterface $logger)
     {
         $this->scopeConfig = $scopeConfig;
+        $this->logger = $logger;
     }
 
-    public function get(string $path): array
+    public function get(string $path, $storeId): array
     {
-        return $this->request('GET', $path, null);
+        return $this->request('GET', $path, null, $storeId);
     }
 
-    public function post(string $path, array $body): array
+    public function post(string $path, array $body, $storeId): array
     {
-        return $this->request('POST', $path, $body);
+        return $this->request('POST', $path, $body, $storeId);
     }
 
-    private function request(string $method, string $path, ?array $body): array
+    private function request(string $method, string $path, ?array $body, $storeId): array
     {
-        $token = $this->token();
+        $token = $this->token($storeId);
         if ($token === null) {
             return ['ok' => false, 'body' => [], 'error' => 'Paystand token is not available.'];
         }
 
-        $ch = curl_init($this->baseUrl() . $path);
+        $ch = curl_init($this->baseUrl($storeId) . $path);
         $headers = [
             'Authorization: Bearer ' . $token,
             'Accept: application/json',
             'Content-Type: application/json'
         ];
         curl_setopt($ch, CURLOPT_CUSTOMREQUEST, $method);
-        curl_setopt($ch, CURLOPT_RETURNTRANSFER, true);
         curl_setopt($ch, CURLOPT_HTTPHEADER, $headers);
-        curl_setopt($ch, CURLOPT_TIMEOUT, 30);
         if ($body !== null) {
             curl_setopt($ch, CURLOPT_POSTFIELDS, json_encode($body));
         }
-        $raw = curl_exec($ch);
-        $status = (int) curl_getinfo($ch, CURLINFO_HTTP_CODE);
-        curl_close($ch);
+        [$raw, $status] = $this->execute($ch, $method . ' ' . $path);
 
         $decoded = json_decode((string) $raw, true);
         if (!is_array($decoded)) {
@@ -71,18 +78,16 @@ class PaystandApi
         return ['ok' => $error === '', 'body' => $decoded, 'error' => $error];
     }
 
-    private function token(): ?string
+    private function token($storeId): ?string
     {
-        $clientId = (string) $this->scopeConfig->getValue(self::CONFIG_CLIENT_ID, ScopeInterface::SCOPE_STORE);
-        $clientSecret = (string) $this->scopeConfig->getValue(self::CONFIG_CLIENT_SECRET, ScopeInterface::SCOPE_STORE);
+        $clientId = (string) $this->config(self::CONFIG_CLIENT_ID, $storeId);
+        $clientSecret = (string) $this->config(self::CONFIG_CLIENT_SECRET, $storeId);
         if ($clientId === '' || $clientSecret === '') {
             return null;
         }
 
-        $ch = curl_init($this->baseUrl() . '/oauth/token');
+        $ch = curl_init($this->baseUrl($storeId) . '/oauth/token');
         curl_setopt($ch, CURLOPT_POST, true);
-        curl_setopt($ch, CURLOPT_RETURNTRANSFER, true);
-        curl_setopt($ch, CURLOPT_TIMEOUT, 30);
         curl_setopt($ch, CURLOPT_HTTPHEADER, ['Content-Type: application/x-www-form-urlencoded']);
         curl_setopt($ch, CURLOPT_POSTFIELDS, http_build_query([
             'grant_type' => 'client_credentials',
@@ -90,8 +95,7 @@ class PaystandApi
             'client_secret' => $clientSecret,
             'scope' => 'auth'
         ]));
-        $raw = curl_exec($ch);
-        curl_close($ch);
+        [$raw] = $this->execute($ch, 'POST /oauth/token');
         $decoded = json_decode((string) $raw, true);
 
         $token = is_array($decoded) ? (string) ($decoded['access_token'] ?? '') : '';
@@ -99,10 +103,35 @@ class PaystandApi
         return $token === '' ? null : $token;
     }
 
-    private function baseUrl(): string
+    /**
+     * Runs the call and logs a transport failure or a non-2xx status. The body is not logged.
+     *
+     * @return array{0: string|false, 1: int}
+     */
+    private function execute($ch, string $call): array
     {
-        $sandbox = $this->scopeConfig->isSetFlag(self::CONFIG_SANDBOX, ScopeInterface::SCOPE_STORE);
+        curl_setopt($ch, CURLOPT_RETURNTRANSFER, true);
+        curl_setopt($ch, CURLOPT_CONNECTTIMEOUT, self::CONNECT_TIMEOUT_SECONDS);
+        curl_setopt($ch, CURLOPT_TIMEOUT, self::TIMEOUT_SECONDS);
+        $raw = curl_exec($ch);
+        $status = (int) curl_getinfo($ch, CURLINFO_HTTP_CODE);
+        $transportError = curl_error($ch);
+        curl_close($ch);
 
-        return $sandbox ? 'https://api.paystand.co/v3' : 'https://api.paystand.com/v3';
+        if ($raw === false || $status < 200 || $status >= 300) {
+            $this->logger->warning('>>>>> PAYSTAND-API: ' . $call . ' failed. HTTP ' . $status . ' ' . $transportError);
+        }
+
+        return [$raw, $status];
+    }
+
+    private function baseUrl($storeId): string
+    {
+        return $this->config(self::CONFIG_USE_SANDBOX, $storeId) ? self::SANDBOX_BASE_URL : self::BASE_URL;
+    }
+
+    private function config(string $path, $storeId)
+    {
+        return $this->scopeConfig->getValue($path, ScopeInterface::SCOPE_STORE, $storeId);
     }
 }

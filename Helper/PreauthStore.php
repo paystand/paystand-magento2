@@ -51,21 +51,6 @@ class PreauthStore
         ];
     }
 
-    public function applyHold($quote, array $data): void
-    {
-        $captured = $data['preauthAmountCaptured'] ?? 0;
-        $amount = $data['preauthAmount'] ?? null;
-        $remaining = $data['preauthAmountRemaining'] ?? $amount;
-
-        $quote->setData('paystand_preauth_id', (string) ($data['preauthId'] ?? ''));
-        $quote->setData('paystand_preauth_status', (string) ($data['preauthStatus'] ?? 'authorized'));
-        $quote->setData('paystand_preauth_amount', $amount);
-        $quote->setData('paystand_preauth_amount_captured', $captured);
-        $quote->setData('paystand_preauth_amount_remaining', $remaining);
-        $quote->setData('paystand_preauth_currency', (string) ($data['preauthCurrency'] ?? ''));
-        $quote->setData('paystand_preauth_expires_at', $data['preauthExpiresAt'] ?? null);
-    }
-
     public function applyRecord($entity, array $record, $paymentId = null): void
     {
         $amount = $record['amount'] ?? null;
@@ -81,10 +66,20 @@ class PreauthStore
         $entity->setData('paystand_preauth_amount_captured', $captured);
         $entity->setData('paystand_preauth_amount_remaining', $remaining);
         $entity->setData('paystand_preauth_currency', (string) ($record['currency'] ?? ''));
-        $entity->setData('paystand_preauth_expires_at', $record['expiresAt'] ?? null);
+        $entity->setData('paystand_preauth_expires_at', $this->toUtcDatetime($record['expiresAt'] ?? null));
         if ($paymentId) {
             $entity->setData('paystand_payment_id', (string) $paymentId);
         }
+    }
+
+    /**
+     * Paystand sends ISO 8601 text. The DATETIME column takes UTC 'Y-m-d H:i:s'.
+     */
+    private function toUtcDatetime($isoTime): ?string
+    {
+        $timestamp = strtotime((string) $isoTime);
+
+        return $timestamp === false ? null : gmdate('Y-m-d H:i:s', $timestamp);
     }
 
     public function copyQuoteToOrder($quote, $order): void

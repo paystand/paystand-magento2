@@ -4,11 +4,12 @@ declare(strict_types=1);
 namespace PayStand\PayStandMagento\Controller\Adminhtml\Order;
 
 use Magento\Backend\App\Action;
+use Magento\Framework\App\Action\HttpPostActionInterface;
 use Magento\Sales\Api\OrderRepositoryInterface;
 use PayStand\PayStandMagento\Helper\PaystandApi;
 use PayStand\PayStandMagento\Helper\PreauthStore;
 
-class Refresh extends Action
+class Refresh extends Action implements HttpPostActionInterface
 {
     public const ADMIN_RESOURCE = 'Magento_Sales::actions_view';
 
@@ -50,7 +51,7 @@ class Refresh extends Action
                 $this->messageManager->addErrorMessage(__('This order has no Paystand authorization.'));
                 return $redirect;
             }
-            $result = $this->api->get('/preAuths/' . rawurlencode($preauthId));
+            $result = $this->api->get('/preAuths/' . rawurlencode($preauthId), $order->getStoreId());
             if (!$result['ok']) {
                 $this->messageManager->addErrorMessage($result['error']);
                 return $redirect;
