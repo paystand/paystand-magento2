@@ -15,14 +15,17 @@ class PreauthVerifier
     public const PREAUTH_ID_PATTERN = '/^[a-z0-9]{16,64}$/i';
 
     private const AUTHORIZED = 'authorized';
-    private const TOLERANCE = 0.01;
 
     /** @var PaystandApi */
     private $api;
 
-    public function __construct(PaystandApi $api)
+    /** @var PreauthTotals */
+    private $totals;
+
+    public function __construct(PaystandApi $api, PreauthTotals $totals)
     {
         $this->api = $api;
+        $this->totals = $totals;
     }
 
     /**
@@ -44,7 +47,7 @@ class PreauthVerifier
         $isThisHold = (string) ($record['id'] ?? '') === $preauthId
             && strtolower((string) ($record['status'] ?? '')) === self::AUTHORIZED
             && $this->quoteIdOf($record) === (string) $quote->getId()
-            && $this->coversQuoteTotal($record, $quote);
+            && $this->isForQuoteTotal($record, $quote);
 
         return $isThisHold ? $record : null;
     }
@@ -60,18 +63,15 @@ class PreauthVerifier
     }
 
     /**
-     * Checkout signs either the base or the quote currency total. A payer surcharge can make the
-     * hold larger than the total, so only a smaller hold is refused.
+     * The hold must be for this cart total, in the base or the quote currency. A payer fee can
+     * make the hold amount larger than the cart total, never smaller.
      */
-    private function coversQuoteTotal(array $record, $quote): bool
+    private function isForQuoteTotal(array $record, $quote): bool
     {
-        $currency = strtoupper(trim((string) ($record['currency'] ?? '')));
+        $cartTotal = $this->totals->cartTotalOf($record);
+        $quoteTotal = $this->totals->quoteTotal($quote, (string) ($record['currency'] ?? ''));
         $amount = (float) ($record['amount'] ?? 0);
-        $totals = [
-            strtoupper((string) $quote->getBaseCurrencyCode()) => (float) $quote->getBaseGrandTotal(),
-            strtoupper((string) $quote->getQuoteCurrencyCode()) => (float) $quote->getGrandTotal()
-        ];
 
-        return isset($totals[$currency]) && $amount + self::TOLERANCE >= $totals[$currency];
+        return $this->totals->matches($cartTotal, $quoteTotal) && $this->totals->covers($amount, $cartTotal);
     }
 }

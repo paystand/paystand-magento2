@@ -12,8 +12,9 @@ use Psr\Log\LoggerInterface;
  */
 class PaystandApi
 {
-    private const CONFIG_CLIENT_ID = 'payment/paystandmagento/client_id';
-    private const CONFIG_CLIENT_SECRET = 'payment/paystandmagento/client_secret';
+    public const CONFIG_CLIENT_ID = 'payment/paystandmagento/client_id';
+    public const CONFIG_CLIENT_SECRET = 'payment/paystandmagento/client_secret';
+    private const CONFIG_CUSTOMER_ID = 'payment/paystandmagento/customer_id';
     private const CONFIG_USE_SANDBOX = 'payment/paystandmagento/use_sandbox';
     private const BASE_URL = 'https://api.paystand.com/v3';
     private const SANDBOX_BASE_URL = 'https://api.paystand.co/v3';
@@ -29,6 +30,11 @@ class PaystandApi
      * @var LoggerInterface
      */
     private $logger;
+
+    /**
+     * @var array<string, string> access tokens by store, for the life of this request
+     */
+    private $tokens = [];
 
     public function __construct(ScopeConfigInterface $scopeConfig, LoggerInterface $logger)
     {
@@ -54,8 +60,10 @@ class PaystandApi
         }
 
         $ch = curl_init($this->baseUrl($storeId) . $path);
+        // An app token reaches merchant resources only with the merchant named in X-CUSTOMER-ID.
         $headers = [
             'Authorization: Bearer ' . $token,
+            'X-CUSTOMER-ID: ' . (string) $this->config(self::CONFIG_CUSTOMER_ID, $storeId),
             'Accept: application/json',
             'Content-Type: application/json'
         ];
@@ -79,6 +87,21 @@ class PaystandApi
     }
 
     private function token($storeId): ?string
+    {
+        $storeKey = (string) $storeId;
+        if (isset($this->tokens[$storeKey])) {
+            return $this->tokens[$storeKey];
+        }
+
+        $token = $this->requestToken($storeId);
+        if ($token !== null) {
+            $this->tokens[$storeKey] = $token;
+        }
+
+        return $token;
+    }
+
+    private function requestToken($storeId): ?string
     {
         $clientId = (string) $this->config(self::CONFIG_CLIENT_ID, $storeId);
         $clientSecret = (string) $this->config(self::CONFIG_CLIENT_SECRET, $storeId);

@@ -9,27 +9,16 @@ namespace PayStand\PayStandMagento\Model;
  */
 class PreauthCaptureGuard
 {
-    public const TOLERANCE = 0.01;
-
     private const CAPTURABLE_STATUSES = ['authorized', 'partially_captured'];
 
     /**
-     * @param array $hold status, remaining, expires_at
+     * @param array $hold status, remaining, expires_at, matches_order_total
      * @return string|null refusal text, or null when the capture may proceed
      */
-    public function refusal(array $hold, $amount): ?string
+    public function refusal(array $hold): ?string
     {
-        $requested = (float) $amount;
-        if ($requested <= 0) {
-            return 'Capture amount must be greater than zero.';
-        }
-
-        $remaining = (float) ($hold['remaining'] ?? 0);
-        if ($requested - $remaining > self::TOLERANCE) {
-            return 'Capture amount is above the remaining authorization.';
-        }
-        if ($remaining - $requested > self::TOLERANCE) {
-            return 'Partial capture is not supported. Capture the full remaining authorization.';
+        if ((float) ($hold['remaining'] ?? 0) <= 0) {
+            return 'Nothing is left to capture on this authorization.';
         }
 
         if (!$this->hasCapturableStatus($hold)) {
@@ -40,12 +29,16 @@ class PreauthCaptureGuard
             return 'Authorization has expired.';
         }
 
+        if (empty($hold['matches_order_total'])) {
+            return 'The order total is not the cart total the card was authorized for. Do not capture.';
+        }
+
         return null;
     }
 
     public function canCapture(array $hold): bool
     {
-        return $this->refusal($hold, $hold['remaining'] ?? 0) === null;
+        return $this->refusal($hold) === null;
     }
 
     private function hasCapturableStatus(array $hold): bool

@@ -671,17 +671,12 @@ define(
                     });
                 }
 
-                if (data.sourceContext === 'preAuthCheckout' && data.status === 'authorized') {
+                // A hold of any status goes to the server, which reads it from Paystand and refuses
+                // one that is not authorized for this cart.
+                if (data.sourceContext === 'preAuthCheckout') {
                     const holdResponse = {
-                        payerId: data.payerId || 'preauth',
                         quote: data.meta && data.meta.quote,
-                        preauthId: data.preAuthId || data.id,
-                        preauthStatus: data.status,
-                        preauthAmount: data.amount,
-                        preauthAmountCaptured: data.amountCaptured || 0,
-                        preauthAmountRemaining: data.amount,
-                        preauthCurrency: data.currency,
-                        preauthExpiresAt: data.expiresAt || ''
+                        preauthId: data.preAuthId || data.id
                     };
                     const holdSave = await fetch('/paystandmagento/checkout/savepaymentdata', {
                         method: 'POST',

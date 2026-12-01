@@ -4,6 +4,9 @@ namespace PayStand\PayStandMagento\Test\Unit\Controller\Checkout;
 
 use PayStand\PayStandMagento\Controller\Checkout\QuotePaymentStatus;
 use PayStand\PayStandMagento\Helper\QuoteAccess;
+use PayStand\PayStandMagento\Helper\PreauthStore;
+use PayStand\PayStandMagento\Model\PreauthTotals;
+use Magento\Framework\App\ResourceConnection;
 use PHPUnit\Framework\TestCase;
 use PHPUnit\Framework\MockObject\MockObject;
 use Psr\Log\LoggerInterface;
@@ -88,6 +91,7 @@ class QuotePaymentStatusTest extends TestCase
         $this->set('resultJsonFactory', $jsonResultFactoryMock);
         $this->set('quoteAccess',       $this->quoteAccessMock);
         $this->set('sessionManager',    $this->sessionManagerMock);
+        $this->set('preauthStore',      new PreauthStore($this->createMock(ResourceConnection::class), new PreauthTotals()));
         $this->set('_request',          $this->requestMock);
     }
 
@@ -159,26 +163,24 @@ class QuotePaymentStatusTest extends TestCase
 
     public function testHoldOnlyQuoteIsAuthorizedAndNotPaid(): void
     {
-        $this->requestMock->method('getParam')->with('quote')->willReturn('4189563');
-
-        $quoteMock = $this->getMockBuilder(Quote::class)
-            ->disableOriginalConstructor()
-            ->onlyMethods(['getId', 'getData'])
-            ->getMock();
-        $quoteMock->method('getId')->willReturn(4189563);
-        $quoteMock->method('getData')->willReturnCallback(function ($key) {
-            if ($key === 'paystand_preauth_id') {
-                return 'preauth-1';
-            }
-            return null;
-        });
-        $this->quoteAccessMock->method('getAuthorizedQuote')->willReturn($quoteMock);
-        $this->quoteAccessMock->method('findOrderByQuoteId')->willReturn(null);
+        $this->requestHeldQuote('10.00');
 
         $this->controller->execute();
 
         $this->assertFalse($this->captured['alreadyPaid']);
         $this->assertTrue($this->captured['alreadyAuthorized']);
+    }
+
+    /**
+     * The cart changed after the hold, so the payer may pay again for the new total.
+     */
+    public function testHoldForAnotherCartTotalIsNotAuthorized(): void
+    {
+        $this->requestHeldQuote('8.00');
+
+        $this->controller->execute();
+
+        $this->assertFalse($this->captured['alreadyAuthorized']);
     }
 
     public function testNotPaidWhenNoPaymentAndNoOrder(): void
@@ -298,6 +300,29 @@ class QuotePaymentStatusTest extends TestCase
      * @param string|null $paymentId
      * @return Quote|MockObject
      */
+    private function requestHeldQuote(string $heldCartTotal): void
+    {
+        $this->requestMock->method('getParam')->with('quote')->willReturn('4189563');
+
+        $data = [
+            'paystand_preauth_id' => 'preauth-1',
+            'paystand_preauth_currency' => 'USD',
+            'paystand_preauth_cart_total' => $heldCartTotal,
+            'base_currency_code' => 'USD',
+            'base_grand_total' => '10.00'
+        ];
+        $quoteMock = $this->getMockBuilder(Quote::class)
+            ->disableOriginalConstructor()
+            ->onlyMethods(['getId', 'getData'])
+            ->getMock();
+        $quoteMock->method('getId')->willReturn(4189563);
+        $quoteMock->method('getData')->willReturnCallback(function ($key) use ($data) {
+            return $data[$key] ?? null;
+        });
+        $this->quoteAccessMock->method('getAuthorizedQuote')->willReturn($quoteMock);
+        $this->quoteAccessMock->method('findOrderByQuoteId')->willReturn(null);
+    }
+
     private function buildQuoteMock(int $id, $paymentId)
     {
         $quoteMock = $this->getMockBuilder(Quote::class)

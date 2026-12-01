@@ -105,6 +105,9 @@ class Paystand extends \Magento\Framework\App\Action\Action
     /** @var PaymentAmountGate */
     private $amountGate;
 
+    /** @var \PayStand\PayStandMagento\Helper\PreauthStore */
+    private $preauthStore;
+
     /**
      * Why the last createOrderFromQuote() failed. 'terminal' means Magento rejected
      * the cart itself, so retrying the same cart fails the same way. 'paymentFailed'
@@ -152,7 +155,8 @@ class Paystand extends \Magento\Framework\App\Action\Action
         LockManagerInterface $lockManager,
         \PayStand\PayStandMagento\Helper\QuoteShipping $quoteShipping,
         \PayStand\PayStandMagento\Helper\CaptureSnapshot $captureSnapshot,
-        PaymentAmountGate $amountGate
+        PaymentAmountGate $amountGate,
+        \PayStand\PayStandMagento\Helper\PreauthStore $preauthStore
     ) {
         $this->_logger = $logger;
         $this->_request = $request;
@@ -172,6 +176,7 @@ class Paystand extends \Magento\Framework\App\Action\Action
         $this->quoteShipping = $quoteShipping;
         $this->captureSnapshot = $captureSnapshot;
         $this->amountGate = $amountGate;
+        $this->preauthStore = $preauthStore;
         $this->updateOrderOn = $this->scopeConfig->getValue(self::UPDATE_ORDER_ON, self::STORE_SCOPE);
         parent::__construct($context);
     }
@@ -959,10 +964,7 @@ class Paystand extends \Magento\Framework\App\Action\Action
                 }
 
                 $invoice = $this->_invoiceService->prepareInvoice($order);
-                $captureCase = $order->getData('paystand_preauth_id')
-                    ? \Magento\Sales\Model\Order\Invoice::CAPTURE_OFFLINE
-                    : \Magento\Sales\Model\Order\Invoice::CAPTURE_ONLINE;
-                $invoice->setRequestedCaptureCase($captureCase);
+                $invoice->setRequestedCaptureCase($this->preauthStore->invoiceCaptureCase($order));
                 $invoice->register();
                 $invoice->getOrder()->setCustomerNoteNotify(false);
                 $invoice->getOrder()->setIsInProcess(true);

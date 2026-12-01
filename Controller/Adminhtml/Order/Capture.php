@@ -56,7 +56,7 @@ class Capture extends Action implements HttpPostActionInterface
             $order = $this->orderRepository->get($orderId);
             $preauthId = (string) $order->getData('paystand_preauth_id');
             $remaining = $order->getData('paystand_preauth_amount_remaining');
-            $refusal = $this->guard->refusal($this->preauthStore->captureHold($order), $remaining);
+            $refusal = $this->guard->refusal($this->preauthStore->captureHold($order));
             if ($preauthId === '' || $refusal !== null) {
                 $this->messageManager->addErrorMessage($refusal ?: __('This order has no Paystand authorization.'));
                 return $redirect;

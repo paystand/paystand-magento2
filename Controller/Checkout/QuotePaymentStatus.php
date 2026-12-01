@@ -8,6 +8,7 @@ use Psr\Log\LoggerInterface;
 use Magento\Framework\Controller\Result\JsonFactory;
 use Magento\Framework\Session\SessionManagerInterface;
 use PayStand\PayStandMagento\Helper\QuoteAccess;
+use PayStand\PayStandMagento\Helper\PreauthStore;
 
 /**
  * QuotePaymentStatus Controller
@@ -51,24 +52,30 @@ class QuotePaymentStatus extends Action
     /** @var SessionManagerInterface */
     protected $sessionManager;
 
+    /** @var PreauthStore */
+    protected $preauthStore;
+
     /**
      * @param Context $context
      * @param LoggerInterface $logger
      * @param JsonFactory $resultJsonFactory
      * @param QuoteAccess $quoteAccess
      * @param SessionManagerInterface $sessionManager
+     * @param PreauthStore $preauthStore
      */
     public function __construct(
         Context $context,
         LoggerInterface $logger,
         JsonFactory $resultJsonFactory,
         QuoteAccess $quoteAccess,
-        SessionManagerInterface $sessionManager
+        SessionManagerInterface $sessionManager,
+        PreauthStore $preauthStore
     ) {
         $this->logger = $logger;
         $this->resultJsonFactory = $resultJsonFactory;
         $this->quoteAccess = $quoteAccess;
         $this->sessionManager = $sessionManager;
+        $this->preauthStore = $preauthStore;
         parent::__construct($context);
     }
 
@@ -119,8 +126,9 @@ class QuotePaymentStatus extends Action
         }
 
         $paymentId = $quote->getData('paystand_payment_id');
-        $preauthId = trim((string) $quote->getData('paystand_preauth_id'));
-        $alreadyAuthorized = $preauthId !== '' && empty($paymentId);
+        // A hold for another cart total does not block paying again: Paystand releases it.
+        $alreadyAuthorized = $this->preauthStore->isHoldOnly($quote)
+            && $this->preauthStore->holdMatchesQuote($quote);
 
         $order = $this->quoteAccess->findOrderByQuoteId((int)$quote->getId());
         $orderExists = (bool)($order && $order->getId());

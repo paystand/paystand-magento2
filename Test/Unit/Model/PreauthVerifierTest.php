@@ -5,12 +5,13 @@ namespace PayStand\PayStandMagento\Test\Unit\Model;
 
 use Magento\Framework\DataObject;
 use PayStand\PayStandMagento\Helper\PaystandApi;
+use PayStand\PayStandMagento\Model\PreauthTotals;
 use PayStand\PayStandMagento\Model\PreauthVerifier;
 use PHPUnit\Framework\MockObject\MockObject;
 use PHPUnit\Framework\TestCase;
 
 /**
- * A hold is stored only when Paystand confirms it is authorized for this quote and covers its total.
+ * A hold is stored only when Paystand confirms it is authorized for this quote and its cart total.
  */
 class PreauthVerifierTest extends TestCase
 {
@@ -30,7 +31,7 @@ class PreauthVerifierTest extends TestCase
     protected function setUp(): void
     {
         $this->api = $this->createMock(PaystandApi::class);
-        $this->verifier = new PreauthVerifier($this->api);
+        $this->verifier = new PreauthVerifier($this->api, new PreauthTotals());
         $this->quote = new DataObject([
             'id' => self::QUOTE_ID,
             'store_id' => self::STORE_ID,
@@ -114,9 +115,37 @@ class PreauthVerifierTest extends TestCase
         $this->assertNotNull($this->verifier->verifiedHold($this->quote, self::PREAUTH_ID));
     }
 
-    public function testHoldWithASurchargeAboveTheTotalIsAccepted(): void
+    public function testHoldWithAFeeOnTheQuoteTotalIsAccepted(): void
+    {
+        $this->paystandReturns($this->hold(['amount' => 11.0, 'originalData' => $this->feeSplit(10.0)]));
+
+        $this->assertNotNull($this->verifier->verifiedHold($this->quote, self::PREAUTH_ID));
+    }
+
+    public function testHoldAboveTheTotalWithoutAFeeSplitIsRefused(): void
     {
         $this->paystandReturns($this->hold(['amount' => 10.3]));
+
+        $this->assertNull($this->verifier->verifiedHold($this->quote, self::PREAUTH_ID));
+    }
+
+    public function testHoldPlacedForALargerCartIsRefused(): void
+    {
+        $this->paystandReturns($this->hold(['amount' => 13.2, 'originalData' => $this->feeSplit(12.0)]));
+
+        $this->assertNull($this->verifier->verifiedHold($this->quote, self::PREAUTH_ID));
+    }
+
+    public function testHoldBelowItsOwnCartTotalIsRefused(): void
+    {
+        $this->paystandReturns($this->hold(['amount' => 9.0, 'originalData' => $this->feeSplit(10.0)]));
+
+        $this->assertNull($this->verifier->verifiedHold($this->quote, self::PREAUTH_ID));
+    }
+
+    public function testOriginalDataSentAsJsonTextIsRead(): void
+    {
+        $this->paystandReturns($this->hold(['amount' => 11.0, 'originalData' => json_encode($this->feeSplit(10.0))]));
 
         $this->assertNotNull($this->verifier->verifiedHold($this->quote, self::PREAUTH_ID));
     }
@@ -131,6 +160,11 @@ class PreauthVerifierTest extends TestCase
     private function paystandReturns(array $record): void
     {
         $this->api->method('get')->willReturn(['ok' => true, 'body' => $record, 'error' => '']);
+    }
+
+    private function feeSplit(float $subtotal): array
+    {
+        return ['feeSplit' => ['subtotal' => $subtotal]];
     }
 
     private function hold(array $overrides = []): array

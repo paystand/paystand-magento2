@@ -15,6 +15,7 @@ use PayStand\PayStandMagento\Controller\Adminhtml\Order\Capture;
 use PayStand\PayStandMagento\Helper\PaystandApi;
 use PayStand\PayStandMagento\Helper\PreauthStore;
 use PayStand\PayStandMagento\Model\PreauthCaptureGuard;
+use PayStand\PayStandMagento\Model\PreauthTotals;
 use PHPUnit\Framework\MockObject\MockObject;
 use PHPUnit\Framework\TestCase;
 
@@ -54,7 +55,10 @@ class CaptureTest extends TestCase
             'paystand_preauth_amount_captured' => '0',
             'paystand_preauth_amount_remaining' => '10.00',
             'paystand_preauth_currency' => 'USD',
-            'paystand_preauth_expires_at' => '2099-01-01 00:00:00'
+            'paystand_preauth_expires_at' => '2099-01-01 00:00:00',
+            'paystand_preauth_cart_total' => '10.00',
+            'base_currency_code' => 'USD',
+            'base_grand_total' => '10.00'
         ]);
 
         $this->api = $this->createMock(PaystandApi::class);
@@ -70,7 +74,7 @@ class CaptureTest extends TestCase
 
         $this->set('orderRepository', $orders);
         $this->set('api', $this->api);
-        $this->set('preauthStore', new PreauthStore($this->resourceRecordingWrites()));
+        $this->set('preauthStore', new PreauthStore($this->resourceRecordingWrites(), new PreauthTotals()));
         $this->set('guard', new PreauthCaptureGuard());
         $this->set('messageManager', $this->messages);
         $this->set('resultRedirectFactory', $this->redirectFactory());
@@ -92,6 +96,14 @@ class CaptureTest extends TestCase
         $this->controller->execute();
 
         $this->assertNull($this->written);
+    }
+
+    public function testOrderTotalThatIsNotTheHeldCartTotalDoesNotCallCapture(): void
+    {
+        $this->order->setData('base_grand_total', '8.00');
+        $this->api->expects($this->never())->method('post');
+
+        $this->controller->execute();
     }
 
     public function testCaptureSendsTheFullRemainingAmountWithTheOrderStore(): void

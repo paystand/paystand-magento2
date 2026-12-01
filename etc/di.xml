@@ -7,6 +7,9 @@
         <plugin name="paystand_captured_quote_submit"
                 type="PayStand\PayStandMagento\Plugin\CapturedQuoteSubmit"
                 sortOrder="20" />
+        <plugin name="paystand_held_quote_submit"
+                type="PayStand\PayStandMagento\Plugin\HeldQuoteSubmit"
+                sortOrder="30" />
     </type>
     <type name="Magento\Quote\Model\Quote">
         <plugin name="paystand_captured_quote_totals"

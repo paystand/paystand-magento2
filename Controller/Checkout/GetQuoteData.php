@@ -22,6 +22,7 @@ use Magento\Store\Model\ScopeInterface;
 use PayStand\PayStandMagento\Helper\CaptureSnapshot;
 use PayStand\PayStandMagento\Helper\CheckoutProof;
 use PayStand\PayStandMagento\Helper\CloudLogger;
+use PayStand\PayStandMagento\Helper\PaystandApi;
 use PayStand\PayStandMagento\Helper\QuoteShipping;
 use Psr\Log\LoggerInterface;
 
@@ -68,7 +69,7 @@ class GetQuoteData implements HttpGetActionInterface, HttpPostActionInterface
     private function proofFor(string $quoteId, $amount, string $currency): string
     {
         $secret = (string) $this->scopeConfig->getValue(
-            'payment/paystandmagento/client_secret',
+            PaystandApi::CONFIG_CLIENT_SECRET,
             ScopeInterface::SCOPE_STORE
         );
         if ($secret === '' || $quoteId === '') {
@@ -317,7 +318,7 @@ class GetQuoteData implements HttpGetActionInterface, HttpPostActionInterface
                     'currency_code' => $quote->getQuoteCurrencyCode(),
                     'base_currency_code' => $quote->getBaseCurrencyCode(),
                     'checkout_client_id' => (string) $this->scopeConfig->getValue(
-                        'payment/paystandmagento/client_id',
+                        PaystandApi::CONFIG_CLIENT_ID,
                         ScopeInterface::SCOPE_STORE
                     ),
                     'checkout_proof_base' => $this->proofFor(

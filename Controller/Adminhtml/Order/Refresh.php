@@ -11,7 +11,8 @@ use PayStand\PayStandMagento\Helper\PreauthStore;
 
 class Refresh extends Action implements HttpPostActionInterface
 {
-    public const ADMIN_RESOURCE = 'Magento_Sales::actions_view';
+    /** Refresh writes the order, so it needs the same right as capture. */
+    public const ADMIN_RESOURCE = 'Magento_Sales::capture';
 
     /**
      * @var OrderRepositoryInterface

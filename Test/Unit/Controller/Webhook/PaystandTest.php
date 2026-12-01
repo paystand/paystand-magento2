@@ -4,6 +4,8 @@ namespace PayStand\PayStandMagento\Test\Unit\Controller\Webhook;
 
 use PayStand\PayStandMagento\Controller\Webhook\Paystand;
 use PayStand\PayStandMagento\Helper\CloudLogger;
+use PayStand\PayStandMagento\Helper\PreauthStore;
+use PayStand\PayStandMagento\Model\PreauthTotals;
 use PayStand\PayStandMagento\Model\PaymentAmountGate;
 use PHPUnit\Framework\TestCase;
 use PHPUnit\Framework\MockObject\MockObject;
@@ -129,6 +131,10 @@ class PaystandTest extends TestCase
         $this->set('_invoiceService',     $this->getMockBuilder(InvoiceService::class)->disableOriginalConstructor()->getMock());
         $this->set('_transactionFactory', $this->getMockBuilder(TransactionFactory::class)->disableOriginalConstructor()->getMock());
         $this->set('_invoiceRepository',  $this->getMockBuilder(InvoiceRepositoryInterface::class)->getMockForAbstractClass());
+        $this->set('preauthStore', new PreauthStore(
+            $this->getMockBuilder(\Magento\Framework\App\ResourceConnection::class)->disableOriginalConstructor()->getMock(),
+            new PreauthTotals()
+        ));
     }
 
     /**

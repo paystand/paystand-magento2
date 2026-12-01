@@ -150,7 +150,7 @@ class SavePaymentData extends Action
             ]);
         }
 
-        $this->preauthStore->applyRecord($quote, $hold);
+        $this->preauthStore->applyVerifiedHold($quote, $hold);
         $this->preauthStore->persistQuote($quote);
 
         return $result->setData([
@@ -196,7 +196,10 @@ class SavePaymentData extends Action
         // getquotedata failed. Older checkout JS does not send it.
         $windowPricedByServer = $data['windowPricedByServer'] ?? null;
 
-        if (!$payerId || !$quoteIdIncoming) {
+        // A hold has no payer yet. Paystand names the payer when the hold is captured.
+        $isHold = !empty($data['preauthId']);
+        $isMissingPayer = !$payerId && !$isHold;
+        if (!$quoteIdIncoming || $isMissingPayer) {
             $this->logger->error('SAVEPAYMENTDATA >>>>>> Missing payerId or quote');
             return $result->setHttpResponseCode(WebapiException::HTTP_BAD_REQUEST)->setData([
                 'success' => false,
@@ -232,7 +235,7 @@ class SavePaymentData extends Action
             }
             $realQuoteId = (int)$quote->getId();
 
-            if (!empty($data['preauthId'])) {
+            if ($isHold) {
                 return $this->saveHold($result, $quote, (string) $data['preauthId']);
             }
 

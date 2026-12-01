@@ -247,10 +247,10 @@ class CapturedQuoteSubmitTest extends TestCase
         );
     }
 
-    public function testOffHelpTextNamesCartPriceRuleFreeze(): void
+    public function testHelpTextSaysWhyACartChangesAfterPayment(): void
     {
         $xml = file_get_contents(dirname(__DIR__, 3) . '/etc/adminhtml/system.xml');
-        $this->assertStringContainsString('cart-price-rule freeze from 3.7.1/3.7.2', (string)$xml);
+        $this->assertStringContainsString('for example when a discount ends', (string)$xml);
     }
 
     /**

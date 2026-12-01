@@ -4,6 +4,8 @@ declare(strict_types=1);
 namespace PayStand\PayStandMagento\Helper;
 
 use Magento\Framework\App\ResourceConnection;
+use Magento\Sales\Model\Order\Invoice;
+use PayStand\PayStandMagento\Model\PreauthTotals;
 
 /**
  * Writes the Paystand hold onto the quote and copies it onto the order.
@@ -11,14 +13,18 @@ use Magento\Framework\App\ResourceConnection;
  */
 class PreauthStore
 {
+    private const CART_TOTAL = 'paystand_preauth_cart_total';
+    private const CURRENCY = 'paystand_preauth_currency';
+
     private const COLUMNS = [
         'paystand_preauth_id',
         'paystand_preauth_status',
         'paystand_preauth_amount',
         'paystand_preauth_amount_captured',
         'paystand_preauth_amount_remaining',
-        'paystand_preauth_currency',
-        'paystand_preauth_expires_at'
+        self::CURRENCY,
+        'paystand_preauth_expires_at',
+        self::CART_TOTAL
     ];
 
     /**
@@ -26,9 +32,15 @@ class PreauthStore
      */
     private $resource;
 
-    public function __construct(ResourceConnection $resource)
+    /**
+     * @var PreauthTotals
+     */
+    private $totals;
+
+    public function __construct(ResourceConnection $resource, PreauthTotals $totals)
     {
         $this->resource = $resource;
+        $this->totals = $totals;
     }
 
     public function isHoldOnly($entity): bool
@@ -40,15 +52,56 @@ class PreauthStore
     }
 
     /**
-     * The stored hold in the shape PreauthCaptureGuard reads.
+     * The stored hold of an order in the shape PreauthCaptureGuard reads.
+     *
+     * @param \Magento\Sales\Model\Order $order
      */
-    public function captureHold($entity): array
+    public function captureHold($order): array
     {
         return [
-            'status' => $entity->getData('paystand_preauth_status'),
-            'remaining' => $entity->getData('paystand_preauth_amount_remaining'),
-            'expires_at' => $entity->getData('paystand_preauth_expires_at')
+            'status' => $order->getData('paystand_preauth_status'),
+            'remaining' => $order->getData('paystand_preauth_amount_remaining'),
+            'expires_at' => $order->getData('paystand_preauth_expires_at'),
+            'matches_order_total' => $this->holdMatchesOrder($order)
         ];
+    }
+
+    /**
+     * Whether the quote total is still the cart total its stored hold was placed for.
+     *
+     * @param \Magento\Quote\Model\Quote $quote
+     */
+    public function holdMatchesQuote($quote): bool
+    {
+        $quoteTotal = $this->totals->quoteTotal($quote, (string) $quote->getData(self::CURRENCY));
+
+        return $this->totals->matches($this->storedCartTotal($quote), $quoteTotal);
+    }
+
+    /**
+     * @param \Magento\Sales\Model\Order $order
+     */
+    private function holdMatchesOrder($order): bool
+    {
+        $orderTotal = $this->totals->orderTotal($order, (string) $order->getData(self::CURRENCY));
+
+        return $this->totals->matches($this->storedCartTotal($order), $orderTotal);
+    }
+
+    private function storedCartTotal($entity): ?float
+    {
+        return $this->totals->money($entity->getData(self::CART_TOTAL));
+    }
+
+    /**
+     * Stores a hold that PreauthVerifier confirmed, with the cart total it was placed for.
+     *
+     * @param \Magento\Quote\Model\Quote $quote
+     */
+    public function applyVerifiedHold($quote, array $record): void
+    {
+        $this->applyRecord($quote, $record);
+        $quote->setData(self::CART_TOTAL, $this->totals->cartTotalOf($record));
     }
 
     public function applyRecord($entity, array $record, $paymentId = null): void
@@ -82,6 +135,18 @@ class PreauthStore
         return $timestamp === false ? null : gmdate('Y-m-d H:i:s', $timestamp);
     }
 
+    /**
+     * Paystand already captured a held order's money, so its invoice is captured offline.
+     *
+     * @param \Magento\Sales\Model\Order $order
+     */
+    public function invoiceCaptureCase($order): string
+    {
+        $hasHold = trim((string) $order->getData('paystand_preauth_id')) !== '';
+
+        return $hasHold ? Invoice::CAPTURE_OFFLINE : Invoice::CAPTURE_ONLINE;
+    }
+
     public function copyQuoteToOrder($quote, $order): void
     {
         foreach (self::COLUMNS as $column) {
@@ -99,6 +164,10 @@ class PreauthStore
         $this->persist('sales_order', (int) $order->getId(), $order);
     }
 
+    /**
+     * Writes only the Paystand columns. A repository save writes the whole entity and runs the
+     * quote and order plugins and observers again.
+     */
     private function persist(string $table, int $entityId, $entity): void
     {
         if ($entityId <= 0) {

@@ -93,7 +93,7 @@ class SavePaymentDataHoldTest extends TestCase
     {
         $record = ['id' => self::PREAUTH_ID, 'status' => 'authorized', 'amount' => 10.0];
         $this->verifier->method('verifiedHold')->willReturn($record);
-        $this->store->expects($this->once())->method('applyRecord')->with($this->anything(), $record);
+        $this->store->expects($this->once())->method('applyVerifiedHold')->with($this->anything(), $record);
 
         $this->saveHold();
     }

@@ -9,6 +9,8 @@ use Magento\Framework\Setup\SchemaSetupInterface;
 
 class AddPaystandPreauthColumns implements SchemaPatchInterface
 {
+    private const ORDER_PAYMENT_ID = 'paystand_payment_id';
+
     /**
      * @var SchemaSetupInterface
      */
@@ -32,7 +34,9 @@ class AddPaystandPreauthColumns implements SchemaPatchInterface
             $this->addDecimal($connection, $table, 'paystand_preauth_amount_remaining', 'Paystand amount remaining');
             $this->addText($connection, $table, 'paystand_preauth_currency', 'Paystand pre-authorization currency');
             $this->addDatetime($connection, $table, 'paystand_preauth_expires_at', 'Paystand pre-authorization expiry');
+            $this->addDecimal($connection, $table, 'paystand_preauth_cart_total', 'Cart total the hold was placed for');
         }
+        $this->addOrderPaymentId($connection);
         $this->schemaSetup->endSetup();
 
         return $this;
@@ -46,6 +50,23 @@ class AddPaystandPreauthColumns implements SchemaPatchInterface
     public function getAliases(): array
     {
         return [];
+    }
+
+    /**
+     * The quote already has paystand_payment_id. Admin capture stores the capture Payment id on the order.
+     */
+    private function addOrderPaymentId($connection): void
+    {
+        $table = $this->schemaSetup->getTable('sales_order');
+        if ($connection->tableColumnExists($table, self::ORDER_PAYMENT_ID)) {
+            return;
+        }
+        $connection->addColumn($table, self::ORDER_PAYMENT_ID, [
+            'type' => Table::TYPE_TEXT,
+            'length' => 64,
+            'nullable' => true,
+            'comment' => 'Paystand payment id of the Admin capture'
+        ]);
     }
 
     private function addText($connection, string $table, string $column, string $comment): void
