@@ -5,7 +5,6 @@ namespace PayStand\PayStandMagento\Test\Unit\Helper;
 
 use Magento\Framework\App\ResourceConnection;
 use Magento\Framework\DataObject;
-use Magento\Sales\Model\Order\Invoice;
 use PayStand\PayStandMagento\Helper\PreauthStore;
 use PayStand\PayStandMagento\Model\PreauthTotals;
 use PHPUnit\Framework\TestCase;
@@ -92,18 +91,6 @@ class PreauthStoreTest extends TestCase
     public function testHoldStoredWithoutACartTotalDoesNotMatch(): void
     {
         $this->assertFalse($this->store()->holdMatchesQuote($this->heldQuote(null)));
-    }
-
-    public function testHeldOrderIsInvoicedOffline(): void
-    {
-        $order = new DataObject(['paystand_preauth_id' => 'pa0123456789abcdefgh']);
-
-        $this->assertSame(Invoice::CAPTURE_OFFLINE, $this->store()->invoiceCaptureCase($order));
-    }
-
-    public function testOrderWithoutAHoldIsInvoicedOnline(): void
-    {
-        $this->assertSame(Invoice::CAPTURE_ONLINE, $this->store()->invoiceCaptureCase(new DataObject()));
     }
 
     private function applied(array $record): DataObject

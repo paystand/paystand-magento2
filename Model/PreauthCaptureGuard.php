@@ -3,8 +3,10 @@ declare(strict_types=1);
 
 namespace PayStand\PayStandMagento\Model;
 
+use Magento\Sales\Model\Order\Invoice;
+
 /**
- * Admin capture is the full remaining authorization, or a refusal.
+ * Capture rules for a held order. Admin capture is the full remaining authorization, or a refusal.
  * Partial capture is not supported. Roadrunner still enforces over-capture.
  */
 class PreauthCaptureGuard
@@ -39,6 +41,18 @@ class PreauthCaptureGuard
     public function canCapture(array $hold): bool
     {
         return $this->refusal($hold) === null;
+    }
+
+    /**
+     * Paystand already captured a held order's money, so its invoice is captured offline.
+     *
+     * @param \Magento\Sales\Model\Order $order
+     */
+    public function invoiceCaptureCase($order): string
+    {
+        $hasHold = trim((string) $order->getData('paystand_preauth_id')) !== '';
+
+        return $hasHold ? Invoice::CAPTURE_OFFLINE : Invoice::CAPTURE_ONLINE;
     }
 
     private function hasCapturableStatus(array $hold): bool

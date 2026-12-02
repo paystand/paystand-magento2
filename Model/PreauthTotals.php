@@ -64,6 +64,11 @@ class PreauthTotals
         return $cartTotal !== null && $holdAmount + self::TOLERANCE >= $cartTotal;
     }
 
+    public function money($value): ?float
+    {
+        return is_numeric($value) ? (float) $value : null;
+    }
+
     /**
      * @param array<int, array{0: mixed, 1: mixed}> $currencyTotals pairs of currency code and total
      */
@@ -82,10 +87,5 @@ class PreauthTotals
     private function currencyCode(string $code): string
     {
         return strtoupper(trim($code));
-    }
-
-    public function money($value): ?float
-    {
-        return is_numeric($value) ? (float) $value : null;
     }
 }

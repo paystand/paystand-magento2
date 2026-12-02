@@ -4,7 +4,6 @@ declare(strict_types=1);
 namespace PayStand\PayStandMagento\Helper;
 
 use Magento\Framework\App\ResourceConnection;
-use Magento\Sales\Model\Order\Invoice;
 use PayStand\PayStandMagento\Model\PreauthTotals;
 
 /**
@@ -133,18 +132,6 @@ class PreauthStore
         $timestamp = strtotime((string) $isoTime);
 
         return $timestamp === false ? null : gmdate('Y-m-d H:i:s', $timestamp);
-    }
-
-    /**
-     * Paystand already captured a held order's money, so its invoice is captured offline.
-     *
-     * @param \Magento\Sales\Model\Order $order
-     */
-    public function invoiceCaptureCase($order): string
-    {
-        $hasHold = trim((string) $order->getData('paystand_preauth_id')) !== '';
-
-        return $hasHold ? Invoice::CAPTURE_OFFLINE : Invoice::CAPTURE_ONLINE;
     }
 
     public function copyQuoteToOrder($quote, $order): void

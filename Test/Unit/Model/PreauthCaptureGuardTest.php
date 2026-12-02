@@ -3,6 +3,8 @@ declare(strict_types=1);
 
 namespace PayStand\PayStandMagento\Test\Unit\Model;
 
+use Magento\Framework\DataObject;
+use Magento\Sales\Model\Order\Invoice;
 use PayStand\PayStandMagento\Model\PreauthCaptureGuard;
 use PHPUnit\Framework\TestCase;
 
@@ -16,6 +18,18 @@ class PreauthCaptureGuardTest extends TestCase
     protected function setUp(): void
     {
         $this->guard = new PreauthCaptureGuard();
+    }
+
+    public function testHeldOrderIsInvoicedOffline(): void
+    {
+        $order = new DataObject(['paystand_preauth_id' => 'pa0123456789abcdefgh']);
+
+        $this->assertSame(Invoice::CAPTURE_OFFLINE, $this->guard->invoiceCaptureCase($order));
+    }
+
+    public function testOrderWithoutAHoldIsInvoicedOnline(): void
+    {
+        $this->assertSame(Invoice::CAPTURE_ONLINE, $this->guard->invoiceCaptureCase(new DataObject()));
     }
 
     public function testOpenAuthorizedHoldPasses(): void

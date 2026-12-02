@@ -105,8 +105,8 @@ class Paystand extends \Magento\Framework\App\Action\Action
     /** @var PaymentAmountGate */
     private $amountGate;
 
-    /** @var \PayStand\PayStandMagento\Helper\PreauthStore */
-    private $preauthStore;
+    /** @var \PayStand\PayStandMagento\Model\PreauthCaptureGuard */
+    private $captureGuard;
 
     /**
      * Why the last createOrderFromQuote() failed. 'terminal' means Magento rejected
@@ -156,7 +156,7 @@ class Paystand extends \Magento\Framework\App\Action\Action
         \PayStand\PayStandMagento\Helper\QuoteShipping $quoteShipping,
         \PayStand\PayStandMagento\Helper\CaptureSnapshot $captureSnapshot,
         PaymentAmountGate $amountGate,
-        \PayStand\PayStandMagento\Helper\PreauthStore $preauthStore
+        \PayStand\PayStandMagento\Model\PreauthCaptureGuard $captureGuard
     ) {
         $this->_logger = $logger;
         $this->_request = $request;
@@ -176,7 +176,7 @@ class Paystand extends \Magento\Framework\App\Action\Action
         $this->quoteShipping = $quoteShipping;
         $this->captureSnapshot = $captureSnapshot;
         $this->amountGate = $amountGate;
-        $this->preauthStore = $preauthStore;
+        $this->captureGuard = $captureGuard;
         $this->updateOrderOn = $this->scopeConfig->getValue(self::UPDATE_ORDER_ON, self::STORE_SCOPE);
         parent::__construct($context);
     }
@@ -964,7 +964,7 @@ class Paystand extends \Magento\Framework\App\Action\Action
                 }
 
                 $invoice = $this->_invoiceService->prepareInvoice($order);
-                $invoice->setRequestedCaptureCase($this->preauthStore->invoiceCaptureCase($order));
+                $invoice->setRequestedCaptureCase($this->captureGuard->invoiceCaptureCase($order));
                 $invoice->register();
                 $invoice->getOrder()->setCustomerNoteNotify(false);
                 $invoice->getOrder()->setIsInProcess(true);

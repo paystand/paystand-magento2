@@ -54,16 +54,20 @@ class PaystandApi
 
     private function request(string $method, string $path, ?array $body, $storeId): array
     {
+        // An app token reaches merchant resources only with the merchant named in X-CUSTOMER-ID.
+        $customerId = trim((string) $this->config(self::CONFIG_CUSTOMER_ID, $storeId));
+        if ($customerId === '') {
+            return $this->failure('Paystand customer id is not configured.');
+        }
         $token = $this->token($storeId);
         if ($token === null) {
-            return ['ok' => false, 'body' => [], 'error' => 'Paystand token is not available.'];
+            return $this->failure('Paystand token is not available.');
         }
 
         $ch = curl_init($this->baseUrl($storeId) . $path);
-        // An app token reaches merchant resources only with the merchant named in X-CUSTOMER-ID.
         $headers = [
             'Authorization: Bearer ' . $token,
-            'X-CUSTOMER-ID: ' . (string) $this->config(self::CONFIG_CUSTOMER_ID, $storeId),
+            'X-CUSTOMER-ID: ' . $customerId,
             'Accept: application/json',
             'Content-Type: application/json'
         ];
@@ -84,6 +88,11 @@ class PaystandApi
         }
 
         return ['ok' => $error === '', 'body' => $decoded, 'error' => $error];
+    }
+
+    private function failure(string $error): array
+    {
+        return ['ok' => false, 'body' => [], 'error' => $error];
     }
 
     private function token($storeId): ?string
