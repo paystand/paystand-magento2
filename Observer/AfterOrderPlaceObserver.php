@@ -18,6 +18,9 @@ use Magento\Quote\Model\QuoteFactory;
 use Magento\Quote\Api\CartRepositoryInterface;
 use Magento\Sales\Api\OrderRepositoryInterface;
 use PayStand\PayStandMagento\Model\PaymentAmountGate;
+use PayStand\PayStandMagento\Model\PaymentRead;
+use PayStand\PayStandMagento\Model\PaystandPaymentReader;
+use Magento\Quote\Model\QuoteIdMaskFactory;
 
 class AfterOrderPlaceObserver implements ObserverInterface
 {
@@ -54,6 +57,12 @@ class AfterOrderPlaceObserver implements ObserverInterface
     /** @var PaymentAmountGate */
     private $amountGate;
 
+    /** @var PaystandPaymentReader */
+    private $paymentReader;
+
+    /** @var QuoteIdMaskFactory */
+    private $quoteIdMaskFactory;
+
     /**
      * PayStand configuration paths
      */
@@ -84,7 +93,9 @@ class AfterOrderPlaceObserver implements ObserverInterface
         QuoteFactory $quoteFactory,
         CartRepositoryInterface $cartRepository,
         OrderRepositoryInterface $orderRepository,
-        PaymentAmountGate $amountGate
+        PaymentAmountGate $amountGate,
+        PaystandPaymentReader $paymentReader,
+        QuoteIdMaskFactory $quoteIdMaskFactory
     ) {
         $this->_logger = $logger;
         $this->scopeConfig = $scopeConfig;
@@ -97,6 +108,8 @@ class AfterOrderPlaceObserver implements ObserverInterface
         $this->_cartRepository = $cartRepository;
         $this->_orderRepository = $orderRepository;
         $this->amountGate = $amountGate;
+        $this->paymentReader = $paymentReader;
+        $this->quoteIdMaskFactory = $quoteIdMaskFactory;
     }
 
     /**
@@ -250,7 +263,7 @@ class AfterOrderPlaceObserver implements ObserverInterface
                     ", Verified state after save: '{$savedState}', status: '{$savedStatus}'"
                 );
                 
-                if ($savedState != 'pending' && $savedState != Order::STATE_PENDING) {
+                if ($savedState !== 'pending') {
                     $this->_logger->error(
                         ">>>>> PAYSTAND-ORDER-OBSERVER-RACE-CONDITION-ERROR: " .
                         "Order state verification failed! Expected 'pending', got '{$savedState}'"
@@ -294,6 +307,21 @@ class AfterOrderPlaceObserver implements ObserverInterface
                             $paymentId = $quotePayment->getAdditionalInformation('paystand_payment_id');
                             $paymentData = $quotePayment->getAdditionalInformation('paystand_payment_data');
 
+                            // Checkout records only the payment id on the quote. Paystand confirms the rest.
+                            if (!$paymentStatus) {
+                                $recorded = $this->readRecordedPayment($quote);
+                                if ($recorded->isFound()) {
+                                    $paymentStatus = $recorded->status();
+                                    $paymentId = (string)$quote->getData('paystand_payment_id');
+                                    $paymentData = json_encode($recorded->payment());
+                                } else {
+                                    $this->_logger->debug(
+                                        ">>>>> PAYSTAND-ORDER-OBSERVER: No confirmed payment for quote " . $quote->getId()
+                                        . ": " . $recorded->failure()
+                                    );
+                                }
+                            }
+
                             $this->_logger->debug(">>>>> PAYSTAND-ORDER-OBSERVER: Payment status from additional info: " . ($paymentStatus ?: 'null'));
                             $this->_logger->debug(">>>>> PAYSTAND-ORDER-OBSERVER: Payment ID from additional info: " . ($paymentId ?: 'null'));
 
@@ -312,7 +340,7 @@ class AfterOrderPlaceObserver implements ObserverInterface
 
                                     // Add payment information to order history
                                     $order->addStatusHistoryComment(
-                                        __('Payment already received via PayStand webhook. Payment status: %1, Payment ID: %2', 
+                                        __('Payment confirmed by Paystand. Payment status: %1, Payment ID: %2', 
                                         $paymentStatus, 
                                         $paymentId)
                                     );
@@ -423,6 +451,46 @@ class AfterOrderPlaceObserver implements ObserverInterface
             " at " . date('Y-m-d H:i:s.u') . 
             ", Total time: {$totalTime}ms"
         );
+    }
+
+    /**
+     * Reads the payment that checkout recorded on the quote. The browser's status is not
+     * trusted, and a payment made for another cart is refused.
+     *
+     * @param \Magento\Quote\Model\Quote $quote
+     */
+    private function readRecordedPayment($quote): PaymentRead
+    {
+        $paymentId = (string)$quote->getData('paystand_payment_id');
+        if ($paymentId === '') {
+            return PaymentRead::failed('no_payment_id');
+        }
+
+        $read = $this->paymentReader->read($paymentId, (string)$this->paymentReader->accessToken());
+        if ($read->isFound() && !$this->isPaymentForQuote($read->payment(), $quote)) {
+            return PaymentRead::failed('quote_mismatch');
+        }
+        return $read;
+    }
+
+    /**
+     * Paystand stores the masked quote id for guests and the quote id for customers.
+     *
+     * @param array<string, mixed> $payment
+     * @param \Magento\Quote\Model\Quote $quote
+     */
+    private function isPaymentForQuote(array $payment, $quote): bool
+    {
+        $paidQuote = (string)($payment['meta']['quote'] ?? '');
+        $quoteId = (string)$quote->getId();
+        if ($paidQuote === '') {
+            return false;
+        }
+        if ($paidQuote === $quoteId) {
+            return true;
+        }
+        $maskedId = (string)$this->quoteIdMaskFactory->create()->load($quoteId, 'quote_id')->getMaskedId();
+        return $maskedId !== '' && $paidQuote === $maskedId;
     }
 
     /**

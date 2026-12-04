@@ -11,6 +11,8 @@ use PHPUnit\Framework\MockObject\MockObject;
 use Psr\Log\LoggerInterface;
 use Magento\Framework\App\Config\ScopeConfigInterface;
 use Magento\Framework\HTTP\Client\Curl;
+use Magento\Framework\HTTP\Client\CurlFactory;
+use PayStand\PayStandMagento\Model\PaystandPaymentReader;
 use Magento\Framework\Lock\LockManagerInterface;
 use Magento\Framework\ObjectManagerInterface;
 use Magento\Quote\Api\CartManagementInterface;
@@ -800,7 +802,7 @@ class CreateOrderFromQuoteTest extends TestCase
                     && $headers['x-customer-id'] === 'cust-1';
             }
         ));
-        $curl->expects($this->once())->method('setTimeout')->with(Paystand::PAYMENT_STATUS_TIMEOUT_SECONDS);
+        $curl->expects($this->once())->method('setTimeout')->with(PaystandPaymentReader::TIMEOUT_SECONDS);
         $curl->expects($this->once())->method('get')->with('https://api.paystand.com/v3/payments/pay-1');
 
         $this->assertSame('failed', $this->readStatus($curl, 'pay-1'));
@@ -1375,26 +1377,32 @@ class CreateOrderFromQuoteTest extends TestCase
             ->onlyMethods(['findOrder'])
             ->getMock();
 
-        $objectManager = $this->getMockBuilder(ObjectManagerInterface::class)->getMockForAbstractClass();
+        $curlFactory = $this->getMockBuilder(CurlFactory::class)
+            ->disableOriginalConstructor()
+            ->onlyMethods(['create'])
+            ->getMock();
         if ($curl) {
-            $objectManager->method('create')->with(Curl::class)->willReturn($curl);
+            $curlFactory->method('create')->willReturn($curl);
         } else {
-            $objectManager->expects($this->never())->method('create');
+            $curlFactory->expects($this->never())->method('create');
         }
         $scopeConfig = $this->getMockBuilder(ScopeConfigInterface::class)->getMockForAbstractClass();
         $scopeConfig->method('getValue')->willReturnCallback(
             function ($path) use ($sandbox) {
-                if ($path === Paystand::CUSTOMER_ID) {
+                if ($path === PaystandPaymentReader::CUSTOMER_ID) {
                     return 'cust-1';
                 }
-                if ($path === Paystand::USE_SANDBOX) {
+                if ($path === PaystandPaymentReader::USE_SANDBOX) {
                     return $sandbox ? '1' : '0';
                 }
                 return null;
             }
         );
-        $this->set('_objectManager', $objectManager);
-        $this->set('scopeConfig', $scopeConfig);
+        $this->set('paymentReader', new PaystandPaymentReader(
+            $scopeConfig,
+            $curlFactory,
+            $this->getMockBuilder(\Psr\Log\LoggerInterface::class)->getMockForAbstractClass()
+        ));
         $this->set('paystandAccessToken', $token);
         $this->set(
             '_logger',

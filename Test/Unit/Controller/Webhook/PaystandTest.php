@@ -109,7 +109,7 @@ class PaystandTest extends TestCase
         // Partial mock: stub out HTTP calls and findOrder (DB)
         $this->controller = $this->getMockBuilder(Paystand::class)
             ->disableOriginalConstructor()
-            ->onlyMethods(['getPaystandAccessToken', 'verifyPaystandEvent', 'findOrder', 'createOrderFromQuote'])
+            ->onlyMethods(['getPaystandAccessToken', 'verifyPaystandEvent', 'findOrder', 'createOrderFromQuote', 'pause'])
             ->getMock();
 
         // Wire all properties the constructor would have set
@@ -449,6 +449,7 @@ class PaystandTest extends TestCase
         $orderMock = $this->buildOrderMock(Order::STATE_CANCELED);
         $this->controller->method('findOrder')->willReturn($orderMock);
         $this->orderRepositoryMock->method('get')->willReturn($orderMock);
+        $this->invoiceCountIs(0);
 
         $this->jsonResultMock->expects($this->once())
             ->method('setHttpResponseCode')
@@ -470,12 +471,7 @@ class PaystandTest extends TestCase
         $this->controller->method('findOrder')->willReturn($orderMock);
         $this->orderRepositoryMock->method('get')->willReturn($orderMock);
 
-        $invoiceCollectionMock = $this->getMockBuilder(\Magento\Sales\Model\ResourceModel\Order\Invoice\Collection::class)
-            ->disableOriginalConstructor()
-            ->getMock();
-        $invoiceCollectionMock->method('addAttributeToFilter')->willReturnSelf();
-        $invoiceCollectionMock->method('count')->willReturn(1);
-        $this->invoiceCollectionFactoryMock->method('create')->willReturn($invoiceCollectionMock);
+        $this->invoiceCountIs(1);
 
         $this->jsonResultMock->expects($this->once())
             ->method('setHttpResponseCode')
@@ -506,6 +502,7 @@ class PaystandTest extends TestCase
 
         $this->controller->method('findOrder')->willReturn($orderMock);
         $this->orderRepositoryMock->method('get')->willReturn($orderMock);
+        $this->invoiceCountIs(0);
 
         $this->jsonResultMock->expects($this->once())
             ->method('setHttpResponseCode')
@@ -582,6 +579,7 @@ class PaystandTest extends TestCase
         $order->expects($this->never())->method('save');
         $this->controller->method('findOrder')->willReturn($order);
         $this->orderRepositoryMock->method('get')->willReturn($order);
+        $this->invoiceCountIs(0);
 
         $this->jsonResultMock->expects($this->once())
             ->method('setHttpResponseCode')
@@ -860,6 +858,132 @@ class PaystandTest extends TestCase
         }
 
         $this->assertFalse($threw, 'execute() must never propagate a Throwable — payment flow must be protected');
+    }
+
+    public function testPaidDeliveryRecordsThePaymentOnACartWithoutOne(): void
+    {
+        $connection = $this->deliverToQuoteWithConnection(['status' => 'posted']);
+
+        $connection->expects($this->once())
+            ->method('update')
+            ->with(
+                'quote',
+                ['paystand_payment_id' => 'pay-test-456'],
+                $this->callback(fn (array $where) => $where['entity_id = ?'] === 42
+                    && in_array("paystand_payment_id IS NULL OR paystand_payment_id = ''", $where, true))
+            )
+            ->willReturn(1);
+
+        $this->controller->execute();
+    }
+
+    public function testFailedDeliveryDoesNotRecordThePayment(): void
+    {
+        $connection = $this->deliverToQuoteWithConnection(['status' => 'failed']);
+
+        $connection->expects($this->never())->method('update');
+
+        $this->controller->execute();
+    }
+
+    public function testProcessingDeliveryDoesNotRecordThePayment(): void
+    {
+        $connection = $this->deliverToQuoteWithConnection(['status' => 'processing']);
+
+        $connection->expects($this->never())->method('update');
+
+        $this->controller->execute();
+    }
+
+    public function testInvoicedOrderIsAnsweredWithoutWaiting(): void
+    {
+        $this->deliverToQuoteWithConnection(['status' => 'posted']);
+        $orderMock = $this->buildOrderMock(Order::STATE_PROCESSING);
+        $this->controller->method('findOrder')->willReturn($orderMock);
+        $this->orderRepositoryMock->method('get')->willReturn($orderMock);
+        $this->invoiceCountIs(1);
+
+        $this->controller->expects($this->never())->method('pause');
+
+        $this->controller->execute();
+    }
+
+    public function testOrderWithoutInvoiceIsUpdatedOnlyAfterCheckoutSavedIt(): void
+    {
+        $this->deliverToQuoteWithConnection(['status' => 'posted']);
+        $orderMock = $this->buildOrderMock(Order::STATE_CANCELED);
+        $this->controller->method('findOrder')->willReturn($orderMock);
+        $this->orderRepositoryMock->method('get')->willReturn($orderMock);
+        $this->invoiceCountIs(0);
+
+        $this->assertSame(Paystand::FIRST_UPDATE_SECONDS, $this->secondsWaited());
+    }
+
+    public function testMissingOrderIsWaitedOnBeforeTheServerPlacesIt(): void
+    {
+        $this->deliverToQuoteWithConnection(['status' => 'posted']);
+        $this->controller->method('findOrder')->willReturn(null);
+        $this->controller->method('createOrderFromQuote')->willReturn(null);
+
+        $this->assertSame(Paystand::ORDER_WAIT_SECONDS, $this->secondsWaited());
+    }
+
+    /**
+     * Runs the delivery and returns the seconds the webhook paused for.
+     */
+    private function secondsWaited(): int
+    {
+        $waited = 0;
+        $this->controller->method('pause')->willReturnCallback(
+            function (int $seconds) use (&$waited) {
+                $waited += $seconds;
+            }
+        );
+        $this->controller->execute();
+        return $waited;
+    }
+
+    private function invoiceCountIs(int $count): void
+    {
+        $invoices = $this->getMockBuilder(\Magento\Sales\Model\ResourceModel\Order\Invoice\Collection::class)
+            ->disableOriginalConstructor()
+            ->onlyMethods(['addAttributeToFilter', 'count'])
+            ->getMock();
+        $invoices->method('addAttributeToFilter')->willReturnSelf();
+        $invoices->method('count')->willReturn($count);
+        $this->invoiceCollectionFactoryMock->method('create')->willReturn($invoices);
+    }
+
+    /**
+     * Verified delivery of a payment for quote 42, whose resource writes through the returned connection.
+     *
+     * @return \Magento\Framework\DB\Adapter\AdapterInterface|MockObject
+     */
+    private function deliverToQuoteWithConnection(array $resource): MockObject
+    {
+        $this->requestMock->method('getContent')->willReturn($this->makeBody(['resource' => $resource]));
+        $this->controller->method('getPaystandAccessToken')->willReturn('fake-token');
+        $this->controller->method('verifyPaystandEvent')->willReturn(true);
+        $this->setupQuoteIdMask();
+
+        $connection = $this->getMockBuilder(\Magento\Framework\DB\Adapter\AdapterInterface::class)
+            ->getMockForAbstractClass();
+        $quoteResource = $this->getMockBuilder(\Magento\Quote\Model\ResourceModel\Quote::class)
+            ->disableOriginalConstructor()
+            ->onlyMethods(['getConnection', 'getMainTable'])
+            ->getMock();
+        $quoteResource->method('getConnection')->willReturn($connection);
+        $quoteResource->method('getMainTable')->willReturn('quote');
+
+        $quoteMock = $this->getMockBuilder(Quote::class)
+            ->disableOriginalConstructor()
+            ->onlyMethods(['getId', 'getReservedOrderId', 'getResource'])
+            ->getMock();
+        $quoteMock->method('getId')->willReturn(42);
+        $quoteMock->method('getReservedOrderId')->willReturn('000000099');
+        $quoteMock->method('getResource')->willReturn($quoteResource);
+        $this->cartRepositoryMock->method('get')->willReturn($quoteMock);
+        return $connection;
     }
 
     /**
