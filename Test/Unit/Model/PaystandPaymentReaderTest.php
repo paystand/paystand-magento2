@@ -40,9 +40,25 @@ class PaystandPaymentReaderTest extends TestCase
 
     public function testAccessTokenComesFromTheTokenResponse(): void
     {
-        $this->curl->method('getBody')->willReturn('{"access_token":"tok-1"}');
+        $this->answer(200, '{"access_token":"tok-1"}');
 
         $this->assertSame('tok-1', $this->reader->accessToken());
+    }
+
+    public function testAccessTokenIsReusedForTheRestOfTheRequest(): void
+    {
+        $this->answer(200, '{"access_token":"tok-1"}');
+        $this->curl->expects($this->once())->method('post');
+
+        $this->reader->accessToken();
+        $this->reader->accessToken();
+    }
+
+    public function testAccessTokenIsNullOnANonOkAnswer(): void
+    {
+        $this->answer(500, '{"access_token":"tok-1"}');
+
+        $this->assertNull($this->reader->accessToken());
     }
 
     public function testAccessTokenIsNullWhenPaystandSendsNone(): void

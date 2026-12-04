@@ -34,6 +34,9 @@ class PaystandPaymentReader
     /** @var LoggerInterface */
     private $logger;
 
+    /** @var string|null Reused for the rest of the request. */
+    private $token;
+
     public function __construct(ScopeConfigInterface $scopeConfig, CurlFactory $curlFactory, LoggerInterface $logger)
     {
         $this->scopeConfig = $scopeConfig;
@@ -45,6 +48,14 @@ class PaystandPaymentReader
      * Returns an OAuth access token, or null when Paystand does not give one.
      */
     public function accessToken(): ?string
+    {
+        if ($this->token === null) {
+            $this->token = $this->requestToken();
+        }
+        return $this->token;
+    }
+
+    private function requestToken(): ?string
     {
         $credentials = [
             'grant_type'    => 'client_credentials',
@@ -63,7 +74,7 @@ class PaystandPaymentReader
         }
         $response = json_decode((string)$curl->getBody());
         $token = is_object($response) ? ($response->access_token ?? null) : null;
-        if (is_string($token) && $token !== '') {
+        if ((int)$curl->getStatus() === 200 && is_string($token) && $token !== '') {
             return $token;
         }
         $this->logger->error('>>>>> PAYSTAND-TOKEN: No access token in the answer, HTTP ' . (int)$curl->getStatus());

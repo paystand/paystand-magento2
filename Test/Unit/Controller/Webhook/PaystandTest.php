@@ -919,6 +919,24 @@ class PaystandTest extends TestCase
         $this->assertSame(Paystand::FIRST_UPDATE_SECONDS, $this->secondsWaited());
     }
 
+    public function testLateOrderStillGetsTimeForCheckoutsLastSave(): void
+    {
+        $this->deliverToQuoteWithConnection(['status' => 'posted']);
+        $orderMock = $this->buildOrderMock(Order::STATE_CANCELED);
+        $appearsAfterSeconds = 13;
+        $lookups = 0;
+        $this->controller->method('findOrder')->willReturnCallback(
+            function () use (&$lookups, $orderMock, $appearsAfterSeconds) {
+                // The first lookup runs before any pause.
+                return $lookups++ >= $appearsAfterSeconds ? $orderMock : null;
+            }
+        );
+        $this->orderRepositoryMock->method('get')->willReturn($orderMock);
+        $this->invoiceCountIs(0);
+
+        $this->assertSame($appearsAfterSeconds + Paystand::ORDER_SETTLE_SECONDS, $this->secondsWaited());
+    }
+
     public function testMissingOrderIsWaitedOnBeforeTheServerPlacesIt(): void
     {
         $this->deliverToQuoteWithConnection(['status' => 'posted']);

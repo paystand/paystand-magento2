@@ -45,6 +45,9 @@ class Paystand extends \Magento\Framework\App\Action\Action
      */
     const FIRST_UPDATE_SECONDS = 10;
 
+    /** An order that appears late also gets this long for checkout's last save. */
+    const ORDER_SETTLE_SECONDS = 3;
+
     /**
      * Longest wait for checkout to place the order. After it, the webhook places the order
      * itself, so a shorter wait can race a slow browser into a second order.
@@ -627,10 +630,14 @@ class Paystand extends \Magento\Framework\App\Action\Action
     {
         $waited = 0;
         $order = $this->findOrder($quote);
-        while ($waited < $this->orderWaitLimit($order)) {
+        $seenAt = $this->orderExists($order) ? 0 : null;
+        while ($waited < $this->orderWaitLimit($order, $seenAt)) {
             $this->pause(self::ORDER_POLL_SECONDS);
             $waited += self::ORDER_POLL_SECONDS;
             $order = $this->findOrder($quote);
+            if ($seenAt === null && $this->orderExists($order)) {
+                $seenAt = $waited;
+            }
         }
 
         $this->_logger->debug(
@@ -640,13 +647,19 @@ class Paystand extends \Magento\Framework\App\Action\Action
         return $order;
     }
 
-    /** @param \Magento\Sales\Model\Order|null $order */
-    private function orderWaitLimit($order): int
+    /**
+     * @param \Magento\Sales\Model\Order|null $order
+     * @param int|null $seenAt Seconds into the wait when the order first appeared.
+     */
+    private function orderWaitLimit($order, ?int $seenAt): int
     {
         if (!$this->orderExists($order)) {
             return self::ORDER_WAIT_SECONDS;
         }
-        return $this->hasInvoice($order) ? 0 : self::FIRST_UPDATE_SECONDS;
+        if ($this->hasInvoice($order)) {
+            return 0;
+        }
+        return max(self::FIRST_UPDATE_SECONDS, $seenAt + self::ORDER_SETTLE_SECONDS);
     }
 
     /** @param \Magento\Sales\Model\Order|null $order */
@@ -679,8 +692,6 @@ class Paystand extends \Magento\Framework\App\Action\Action
         // Initialize default options and set the body for this request
         $curlOptions = [
             CURLOPT_USERAGENT => "Mozilla/5.0 (X11; Ubuntu; Linux x86_64; rv:32.0) Gecko/20100101 Firefox/32.0",
-            CURLOPT_SSL_VERIFYPEER => false,
-            CURLOPT_SSL_VERIFYHOST => false,
             CURLOPT_RETURNTRANSFER => true,
             CURLOPT_CUSTOMREQUEST => $verb,
             CURLOPT_FOLLOWLOCATION => true,

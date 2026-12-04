@@ -233,6 +233,9 @@ class AfterOrderPlaceObserver implements ObserverInterface
         if ($payment->getMethod() == Directpost::METHOD_CODE) {
             $this->_logger->debug(">>>>> PAYSTAND-ORDER-OBSERVER: Payment method matches Paystand, continuing with processing");
 
+            // Read before the first save. The webhook can see the order once it is saved.
+            $confirmed = $this->confirmRecordedPayment($order);
+
             // New Paystand orders start pending and are saved at once, before the webhook can
             // process them.
             $beforeSetStateTime = microtime(true);
@@ -308,22 +311,14 @@ class AfterOrderPlaceObserver implements ObserverInterface
                             $paymentData = $quotePayment->getAdditionalInformation('paystand_payment_data');
 
                             // Checkout records only the payment id on the quote. Paystand confirms the rest.
-                            if (!$paymentStatus) {
-                                $recorded = $this->readRecordedPayment($quote);
-                                if ($recorded->isFound()) {
-                                    $paymentStatus = $recorded->status();
-                                    $paymentId = (string)$quote->getData('paystand_payment_id');
-                                    $paymentData = json_encode($recorded->payment());
-                                } else {
-                                    $this->_logger->debug(
-                                        ">>>>> PAYSTAND-ORDER-OBSERVER: No confirmed payment for quote " . $quote->getId()
-                                        . ": " . $recorded->failure()
-                                    );
-                                }
+                            if (!$paymentStatus && $confirmed->isFound()) {
+                                $paymentStatus = $confirmed->status();
+                                $paymentId = (string)$quote->getData('paystand_payment_id');
+                                $paymentData = json_encode($confirmed->payment());
                             }
 
-                            $this->_logger->debug(">>>>> PAYSTAND-ORDER-OBSERVER: Payment status from additional info: " . ($paymentStatus ?: 'null'));
-                            $this->_logger->debug(">>>>> PAYSTAND-ORDER-OBSERVER: Payment ID from additional info: " . ($paymentId ?: 'null'));
+                            $this->_logger->debug(">>>>> PAYSTAND-ORDER-OBSERVER: Payment status: " . ($paymentStatus ?: 'null'));
+                            $this->_logger->debug(">>>>> PAYSTAND-ORDER-OBSERVER: Payment ID: " . ($paymentId ?: 'null'));
 
                             if ($paymentStatus) {
                                 $this->_logger->debug(">>>>> PAYSTAND-ORDER-OBSERVER: Found payment status '{$paymentStatus}' on quote payment " . $quote->getId());
@@ -451,6 +446,42 @@ class AfterOrderPlaceObserver implements ObserverInterface
             " at " . date('Y-m-d H:i:s.u') . 
             ", Total time: {$totalTime}ms"
         );
+    }
+
+    /**
+     * Confirms with Paystand the payment that checkout recorded on the order's quote.
+     * A failure is logged, and the order then waits for the webhook.
+     *
+     * @param \Magento\Sales\Model\Order $order
+     */
+    private function confirmRecordedPayment($order): PaymentRead
+    {
+        try {
+            $quote = $this->_cartRepository->get((int)$order->getQuoteId());
+        } catch (\Exception $e) {
+            return PaymentRead::failed('no_quote');
+        }
+
+        $confirmed = $this->readRecordedPayment($quote);
+        if (!$confirmed->isFound()) {
+            $this->logUnconfirmedPayment($quote, $confirmed->failure());
+        }
+        return $confirmed;
+    }
+
+    /**
+     * A cart with no payment id is normal. Any other failure leaves a paid order pending.
+     *
+     * @param \Magento\Quote\Model\Quote $quote
+     */
+    private function logUnconfirmedPayment($quote, string $failure): void
+    {
+        $message = ">>>>> PAYSTAND-ORDER-OBSERVER: No confirmed payment for quote " . $quote->getId() . ": " . $failure;
+        if ($failure === 'no_payment_id') {
+            $this->_logger->debug($message);
+            return;
+        }
+        $this->_logger->warning($message);
     }
 
     /**
