@@ -456,17 +456,31 @@ class AfterOrderPlaceObserver implements ObserverInterface
      */
     private function confirmRecordedPayment($order): PaymentRead
     {
+        // Any unexpected throw must leave the order pending for the webhook. The
+        // shopper already paid; placeOrder must not fail because of this read.
         try {
-            $quote = $this->_cartRepository->get((int)$order->getQuoteId());
-        } catch (\Exception $e) {
-            return PaymentRead::failed('no_quote');
-        }
+            try {
+                $quote = $this->_cartRepository->get((int)$order->getQuoteId());
+            } catch (\Exception $e) {
+                $this->_logger->warning(
+                    '>>>>> PAYSTAND-ORDER-OBSERVER: No quote for order '
+                    . $order->getIncrementId() . ': ' . $e->getMessage()
+                );
+                return PaymentRead::failed('no_quote');
+            }
 
-        $confirmed = $this->readRecordedPayment($quote);
-        if (!$confirmed->isFound()) {
-            $this->logUnconfirmedPayment($quote, $confirmed->failure());
+            $confirmed = $this->readRecordedPayment($quote);
+            if (!$confirmed->isFound()) {
+                $this->logUnconfirmedPayment($quote, $confirmed->failure());
+            }
+            return $confirmed;
+        } catch (\Throwable $e) {
+            $this->_logger->warning(
+                '>>>>> PAYSTAND-ORDER-OBSERVER: Payment confirm threw for order '
+                . $order->getIncrementId() . ': ' . $e->getMessage()
+            );
+            return PaymentRead::failed('exception');
         }
-        return $confirmed;
     }
 
     /**

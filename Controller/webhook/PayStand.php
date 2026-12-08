@@ -13,6 +13,7 @@ use Magento\Sales\Model\Order;
 use PayStand\PayStandMagento\Exception\CapturedCartChangedException;
 use PayStand\PayStandMagento\Helper\CaptureSnapshot;
 use PayStand\PayStandMagento\Helper\CloudLogger;
+use PayStand\PayStandMagento\Helper\QuoteAccess;
 use PayStand\PayStandMagento\Model\Config\Source\PaymentStatus;
 use PayStand\PayStandMagento\Model\PaymentAmountGate;
 use PayStand\PayStandMagento\Model\PaystandPaymentReader;
@@ -116,6 +117,9 @@ class Paystand extends \Magento\Framework\App\Action\Action
     /** @var PaystandPaymentReader */
     private $paymentReader;
 
+    /** @var QuoteAccess */
+    private $quoteAccess;
+
     /**
      * Why the last createOrderFromQuote() failed. 'terminal' means Magento rejected
      * the cart itself, so retrying the same cart fails the same way. 'paymentFailed'
@@ -164,7 +168,8 @@ class Paystand extends \Magento\Framework\App\Action\Action
         \PayStand\PayStandMagento\Helper\QuoteShipping $quoteShipping,
         \PayStand\PayStandMagento\Helper\CaptureSnapshot $captureSnapshot,
         PaymentAmountGate $amountGate,
-        PaystandPaymentReader $paymentReader
+        PaystandPaymentReader $paymentReader,
+        QuoteAccess $quoteAccess
     ) {
         $this->_logger = $logger;
         $this->_request = $request;
@@ -185,6 +190,7 @@ class Paystand extends \Magento\Framework\App\Action\Action
         $this->captureSnapshot = $captureSnapshot;
         $this->amountGate = $amountGate;
         $this->paymentReader = $paymentReader;
+        $this->quoteAccess = $quoteAccess;
         $this->updateOrderOn = $this->scopeConfig->getValue(self::UPDATE_ORDER_ON, self::STORE_SCOPE);
         parent::__construct($context);
     }
@@ -1016,15 +1022,12 @@ class Paystand extends \Magento\Framework\App\Action\Action
         $reservedOrderId = $quote->getReservedOrderId();
         $this->_logger->debug(">>>>> PAYSTAND-WEBHOOK: Finding order for Quote ID: {$quoteId}, Reserved Order ID: {$reservedOrderId}");
 
-        $order = null;
-
         // Method 1: Try to load by increment ID
         try {
             $order = $this->_objectManager->create(\Magento\Sales\Model\Order::class)
                 ->loadByIncrementId($reservedOrderId);
 
-            if ($order && $order->getId()) {
-                $this->_logger->debug(">>>>> PAYSTAND-WEBHOOK: Found order by increment ID: " . $order->getIncrementId());
+            if ($this->acceptFoundOrder($order, $quote, 'increment ID')) {
                 return $order;
             }
         } catch (\Exception $e) {
@@ -1037,8 +1040,12 @@ class Paystand extends \Magento\Framework\App\Action\Action
                 $order = $this->_objectManager->create(\Magento\Sales\Model\Order::class)
                     ->load($reservedOrderId);
 
-                if ($order && $order->getId()) {
-                    $this->_logger->debug(">>>>> PAYSTAND-WEBHOOK: Found order by entity ID: " . $order->getIncrementId());
+                // A numeric reserved id can match an unrelated entity_id. Require the
+                // same quote id as well as ownership.
+                if ($order && $order->getId()
+                    && (int)$order->getQuoteId() === (int)$quoteId
+                    && $this->acceptFoundOrder($order, $quote, 'entity ID')
+                ) {
                     return $order;
                 }
             } catch (\Exception $e) {
@@ -1055,8 +1062,9 @@ class Paystand extends \Magento\Framework\App\Action\Action
 
             if ($orderCollection->getSize() > 0) {
                 $order = $orderCollection->getFirstItem();
-                $this->_logger->debug(">>>>> PAYSTAND-WEBHOOK: Found order by quote ID: " . $order->getIncrementId());
-                return $order;
+                if ($this->acceptFoundOrder($order, $quote, 'quote ID')) {
+                    return $order;
+                }
             }
         } catch (\Exception $e) {
             $this->_logger->debug(">>>>> PAYSTAND-WEBHOOK: Error finding order by quote ID: " . $e->getMessage());
@@ -1080,8 +1088,7 @@ class Paystand extends \Magento\Framework\App\Action\Action
                 $order = $this->_objectManager->create(\Magento\Sales\Model\Order::class)
                     ->load($orderData['entity_id']);
 
-                if ($order && $order->getId()) {
-                    $this->_logger->debug(">>>>> PAYSTAND-WEBHOOK: Found order by direct database query: " . $order->getIncrementId());
+                if ($this->acceptFoundOrder($order, $quote, 'direct database query')) {
                     return $order;
                 }
             }
@@ -1091,6 +1098,36 @@ class Paystand extends \Magento\Framework\App\Action\Action
 
         $this->_logger->debug(">>>>> PAYSTAND-WEBHOOK: Could not find any order for Quote ID: {$quoteId}");
         return null;
+    }
+
+    /**
+     * Keep an order only when it belongs to this cart. A shared quote id can
+     * point at another customer's order (PHD-50255 / PROD-17225).
+     *
+     * @param \Magento\Sales\Model\Order|null $order
+     * @param \Magento\Quote\Model\Quote $quote
+     * @param string $via Lookup method name for the debug log
+     * @return bool
+     */
+    private function acceptFoundOrder($order, $quote, string $via): bool
+    {
+        if (!$order || !$order->getId()) {
+            return false;
+        }
+
+        if ($this->quoteAccess->orderBelongsToQuote($order, $quote)) {
+            $this->_logger->debug(
+                '>>>>> PAYSTAND-WEBHOOK: Found order by ' . $via . ': ' . $order->getIncrementId()
+            );
+            return true;
+        }
+
+        $this->_logger->warning(
+            '>>>>> PAYSTAND-WEBHOOK: Ignored order for a different customer via ' . $via
+            . '. quote_id=' . $quote->getId()
+            . ' increment_id=' . $order->getIncrementId()
+        );
+        return false;
     }
 
     /**
@@ -1622,20 +1659,7 @@ class Paystand extends \Magento\Framework\App\Action\Action
      */
     protected function resolveQuoteCustomerEmail($quote)
     {
-        if ($quote->getCustomerEmail()) {
-            return $quote->getCustomerEmail();
-        }
-
-        $billing = $quote->getBillingAddress();
-        if ($billing && $billing->getEmail()) {
-            return $billing->getEmail();
-        }
-
-        $shipping = $quote->getShippingAddress();
-        if ($shipping && $shipping->getEmail()) {
-            return $shipping->getEmail();
-        }
-
-        return null;
+        $email = $this->quoteAccess->resolveQuoteCustomerEmail($quote);
+        return $email !== '' ? $email : null;
     }
 }

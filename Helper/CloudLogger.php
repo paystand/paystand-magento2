@@ -85,6 +85,11 @@ class CloudLogger
     // window charges tax for the restored address; placeOrder may not.
     const EVENT_QUOTE_ADDRESS_RESTORE_FAILED = 'quote_address_restore_failed';
 
+    // An order on this quote id belongs to a different customer (or is older than
+    // the cart). The re-charge guard and webhook ignore it. error_message holds
+    // increment_id=… only — never the other customer's email.
+    const EVENT_RECHARGE_GUARD_MISMATCH = 'recharge_guard_mismatch';
+
     /**
      * Resolve the merchant's customer ID from store config.
      * Falls back to publishable key if customer ID is not set.

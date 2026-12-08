@@ -23,7 +23,7 @@ class PaystandPaymentReader
     public const BASE_URL = 'https://api.paystand.com/v3';
 
     /** Longest wait for one Paystand call. Order placement and the webhook wait on it. */
-    public const TIMEOUT_SECONDS = 5;
+    public const TIMEOUT_SECONDS = 3;
 
     /** @var ScopeConfigInterface */
     private $scopeConfig;

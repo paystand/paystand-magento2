@@ -85,6 +85,29 @@ class CreateOrderFromQuoteTest extends TestCase
         $this->set('cartRepository',   $this->cartRepositoryMock);
         $this->set('cartManagement',   $this->cartManagementMock);
         $this->set('_orderRepository', $this->orderRepositoryMock);
+        $quoteAccess = $this->getMockBuilder(\PayStand\PayStandMagento\Helper\QuoteAccess::class)
+            ->disableOriginalConstructor()
+            ->getMock();
+        $quoteAccess->method('resolveQuoteCustomerEmail')->willReturnCallback(function ($quote) {
+            $email = strtolower(trim((string)$quote->getCustomerEmail()));
+            if ($email !== '') {
+                return $email;
+            }
+            $billing = $quote->getBillingAddress();
+            if ($billing) {
+                $email = strtolower(trim((string)$billing->getEmail()));
+                if ($email !== '') {
+                    return $email;
+                }
+            }
+            $shipping = $quote->getShippingAddress();
+            if ($shipping) {
+                return strtolower(trim((string)$shipping->getEmail()));
+            }
+            return '';
+        });
+        $quoteAccess->method('orderBelongsToQuote')->willReturn(true);
+        $this->set('quoteAccess', $quoteAccess);
     }
 
     /**

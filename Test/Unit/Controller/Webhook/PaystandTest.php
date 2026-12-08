@@ -123,6 +123,9 @@ class PaystandTest extends TestCase
         $this->set('_orderRepository',           $this->orderRepositoryMock);
         $this->set('_invoiceCollectionFactory',  $this->invoiceCollectionFactoryMock);
         $this->set('updateOrderOn',              'posted');
+        $this->set('quoteAccess', $this->getMockBuilder(\PayStand\PayStandMagento\Helper\QuoteAccess::class)
+            ->disableOriginalConstructor()
+            ->getMock());
 
         // Unused-in-early-paths deps
         $this->set('_builderInterface',   $this->getMockBuilder(BuilderInterface::class)->getMockForAbstractClass());

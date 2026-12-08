@@ -7,6 +7,7 @@ use Magento\Customer\Model\Session as CustomerSession;
 use Magento\Framework\Exception\NoSuchEntityException;
 use Magento\Quote\Api\CartRepositoryInterface;
 use Magento\Quote\Model\QuoteIdMaskFactory;
+use Magento\Sales\Model\Order;
 use Magento\Sales\Model\ResourceModel\Order\CollectionFactory as OrderCollectionFactory;
 use Psr\Log\LoggerInterface;
 
@@ -161,16 +162,122 @@ class QuoteAccess
     }
 
     /**
-     * Find the most recent sales order for a quote id, if any.
+     * Email for this cart: quote email, then billing, then shipping.
+     * Guests often have no quote.customer_email until placeOrder copies it.
      *
-     * Mirrors the "by quote id" lookup used by the webhook controller's
-     * findOrder(), which is the authoritative check for whether placeOrder
-     * produced an order for this cart.
+     * @param \Magento\Quote\Api\Data\CartInterface|\Magento\Quote\Model\Quote $quote
+     * @return string
+     */
+    public function resolveQuoteCustomerEmail($quote): string
+    {
+        $email = strtolower(trim((string)$quote->getCustomerEmail()));
+        if ($email !== '') {
+            return $email;
+        }
+
+        try {
+            $billing = $quote->getBillingAddress();
+            if ($billing) {
+                $email = strtolower(trim((string)$billing->getEmail()));
+                if ($email !== '') {
+                    return $email;
+                }
+            }
+        } catch (\Throwable $e) {
+            // Address load can fail on a bare mock or a broken quote.
+        }
+
+        try {
+            $shipping = $quote->getShippingAddress();
+            if ($shipping) {
+                return strtolower(trim((string)$shipping->getEmail()));
+            }
+        } catch (\Throwable $e) {
+            // Same as billing.
+        }
+
+        return '';
+    }
+
+    /**
+     * True when the order is not proven to belong to a different cart/customer.
+     *
+     * Same customer id still counts when the email changed. Different emails, or
+     * different customer ids, do not. An order older than the quote cannot be
+     * from this cart. Missing identity keeps the old match, except the age rule.
+     *
+     * @param Order $order
+     * @param \Magento\Quote\Api\Data\CartInterface|\Magento\Quote\Model\Quote $quote
+     * @return bool
+     */
+    public function orderBelongsToQuote(Order $order, $quote): bool
+    {
+        $orderCreated = strtotime((string)$order->getCreatedAt());
+        $quoteCreated = strtotime((string)$quote->getCreatedAt());
+        if ($orderCreated > 0 && $quoteCreated > 0 && $orderCreated < $quoteCreated) {
+            return false;
+        }
+
+        $orderCustomerId = (int)$order->getCustomerId();
+        $quoteCustomerId = (int)$quote->getCustomerId();
+        if ($orderCustomerId > 0 && $quoteCustomerId > 0 && $orderCustomerId === $quoteCustomerId) {
+            return true;
+        }
+
+        $orderEmail = strtolower(trim((string)$order->getCustomerEmail()));
+        $quoteEmail = $this->resolveQuoteCustomerEmail($quote);
+        if ($orderEmail !== '' && $quoteEmail !== '' && $orderEmail !== $quoteEmail) {
+            return false;
+        }
+
+        // Same customer id already returned. Any remaining pair of ids is a mismatch.
+        if ($orderCustomerId > 0 && $quoteCustomerId > 0) {
+            return false;
+        }
+
+        return true;
+    }
+
+    /**
+     * The newest sales order for this quote id that belongs to this cart.
+     *
+     * A shared quote id can point at another customer's order. That order must
+     * not be returned to checkout, the success page, or the webhook.
      *
      * @param int $quoteId
-     * @return \Magento\Sales\Model\Order|null
+     * @param \Magento\Quote\Api\Data\CartInterface|\Magento\Quote\Model\Quote|null $quote
+     *        When null, the quote is loaded by id for the ownership check.
+     * @return Order|null
      */
-    public function findOrderByQuoteId(int $quoteId)
+    public function findOrderByQuoteId(int $quoteId, $quote = null)
+    {
+        $order = $this->loadNewestOrderForQuoteId($quoteId);
+        if (!$order) {
+            return null;
+        }
+
+        if ($quote === null) {
+            try {
+                $quote = $this->cartRepository->get($quoteId);
+            } catch (\Exception $e) {
+                // Quote gone: keep the order. Success-page repair still needs it.
+                return $order;
+            }
+        }
+
+        if ($this->orderBelongsToQuote($order, $quote)) {
+            return $order;
+        }
+
+        $this->reportForeignOrder($quote, $order);
+        return null;
+    }
+
+    /**
+     * @param int $quoteId
+     * @return Order|null
+     */
+    private function loadNewestOrderForQuoteId(int $quoteId)
     {
         try {
             $collection = $this->orderCollectionFactory->create()
@@ -189,5 +296,29 @@ class QuoteAccess
         }
 
         return null;
+    }
+
+    /**
+     * @param \Magento\Quote\Api\Data\CartInterface|\Magento\Quote\Model\Quote $quote
+     * @param Order $order
+     * @return void
+     */
+    private function reportForeignOrder($quote, Order $order): void
+    {
+        $incrementId = (string)$order->getIncrementId();
+        $this->logger->warning(
+            'QUOTEACCESS >>>>>> Ignored order for a different customer.'
+            . ' quote_id=' . $quote->getId()
+            . ' increment_id=' . $incrementId
+        );
+
+        try {
+            CloudLogger::ship(CloudLogger::EVENT_RECHARGE_GUARD_MISMATCH, [
+                'quote_id'      => (string)$quote->getId(),
+                'error_message' => 'increment_id=' . $incrementId,
+            ]);
+        } catch (\Throwable $e) {
+            // Telemetry must never disturb checkout or the webhook.
+        }
     }
 }

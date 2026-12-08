@@ -7,8 +7,6 @@ use Magento\Framework\App\Action\Context;
 use Psr\Log\LoggerInterface;
 use Magento\Framework\Controller\Result\JsonFactory;
 use Magento\Framework\Session\SessionManagerInterface;
-use Magento\Quote\Model\Quote;
-use Magento\Sales\Model\Order;
 use PayStand\PayStandMagento\Helper\QuoteAccess;
 
 /**
@@ -122,10 +120,10 @@ class QuotePaymentStatus extends Action
 
         $paymentId = $quote->getData('paystand_payment_id');
 
-        $order = $this->quoteAccess->findOrderByQuoteId((int)$quote->getId());
-        $orderForThisCustomer = $this->orderForThisCustomer($order, $quote);
-        $orderExists = $orderForThisCustomer !== null;
-        $incrementId = $orderExists ? (string)$orderForThisCustomer->getIncrementId() : null;
+        // Ownership lives in QuoteAccess so OrderStatus and the webhook share it.
+        $order = $this->quoteAccess->findOrderByQuoteId((int)$quote->getId(), $quote);
+        $orderExists = (bool)($order && $order->getId());
+        $incrementId = $orderExists ? (string)$order->getIncrementId() : null;
 
         $alreadyPaid = !empty($paymentId) || $orderExists;
 
@@ -136,66 +134,6 @@ class QuotePaymentStatus extends Action
             'orderExists' => $orderExists,
             'incrementId' => $incrementId
         ]);
-    }
-
-    /**
-     * The order on this quote id, when it belongs to this cart's customer.
-     *
-     * A shared quote id can point at another customer's order. That order must
-     * not block checkout and must not be returned. Same customer id still
-     * counts when the email changed. Different emails, or different customer
-     * ids, do not. Missing identity keeps the old block.
-     *
-     * @param Order|null $order
-     * @param Quote $quote
-     * @return Order|null
-     */
-    private function orderForThisCustomer($order, Quote $quote)
-    {
-        if (!$order || !$order->getId()) {
-            return null;
-        }
-
-        if ($this->orderBelongsToQuote($order, $quote)) {
-            return $order;
-        }
-
-        $this->logger->warning(
-            'QUOTEPAYMENTSTATUS >>>>>> Ignored order for a different customer.'
-            . ' quote_id=' . $quote->getId()
-            . ' increment_id=' . $order->getIncrementId()
-        );
-
-        return null;
-    }
-
-    /**
-     * True when the order is not proven to belong to a different customer.
-     *
-     * @param Order $order
-     * @param Quote $quote
-     * @return bool
-     */
-    private function orderBelongsToQuote(Order $order, Quote $quote): bool
-    {
-        $orderCustomerId = (int)$order->getCustomerId();
-        $quoteCustomerId = (int)$quote->getCustomerId();
-        if ($orderCustomerId > 0 && $quoteCustomerId > 0 && $orderCustomerId === $quoteCustomerId) {
-            return true;
-        }
-
-        $orderEmail = strtolower(trim((string)$order->getCustomerEmail()));
-        $quoteEmail = strtolower(trim((string)$quote->getCustomerEmail()));
-        if ($orderEmail !== '' && $quoteEmail !== '' && $orderEmail !== $quoteEmail) {
-            return false;
-        }
-
-        // Same customer id already returned. Any remaining pair of ids is a mismatch.
-        if ($orderCustomerId > 0 && $quoteCustomerId > 0) {
-            return false;
-        }
-
-        return true;
     }
 
     /**

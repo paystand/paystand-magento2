@@ -185,10 +185,11 @@ class QuoteAccessTest extends TestCase
 
     public function testFindOrderByQuoteIdReturnsTheOrderForTheQuote(): void
     {
-        $orderMock = $this->buildOrderMock(42, 'W001369548');
+        $orderMock = $this->buildOrderMock(42, 'W001369548', 90483, 'a@example.com', '2026-12-08 12:00:00');
+        $quoteMock = $this->buildOwnedQuoteMock(4189563, 90483, 'a@example.com', '2026-12-08 11:00:00');
         $this->setupOrderCollection(4189563, 1, $orderMock);
 
-        $this->assertSame($orderMock, $this->helper->findOrderByQuoteId(4189563));
+        $this->assertSame($orderMock, $this->helper->findOrderByQuoteId(4189563, $quoteMock));
     }
 
     /**
@@ -196,10 +197,11 @@ class QuoteAccessTest extends TestCase
      */
     public function testFindOrderByQuoteIdReturnsTheNewestOfDuplicateOrders(): void
     {
-        $newest = $this->buildOrderMock(43, 'W001369549');
+        $newest = $this->buildOrderMock(43, 'W001369549', 90483, 'a@example.com', '2026-12-08 12:00:00');
+        $quoteMock = $this->buildOwnedQuoteMock(4189563, 90483, 'a@example.com', '2026-12-08 11:00:00');
         $this->setupOrderCollection(4189563, 2, $newest);
 
-        $this->assertSame($newest, $this->helper->findOrderByQuoteId(4189563));
+        $this->assertSame($newest, $this->helper->findOrderByQuoteId(4189563, $quoteMock));
     }
 
     public function testFindOrderByQuoteIdReturnsNullWhenTheLookupFails(): void
@@ -208,6 +210,39 @@ class QuoteAccessTest extends TestCase
             ->willThrowException(new \RuntimeException('db gone'));
 
         $this->assertNull($this->helper->findOrderByQuoteId(4189563));
+    }
+
+    public function testFindOrderByQuoteIdIgnoresAnotherCustomersOrder(): void
+    {
+        $orderMock = $this->buildOrderMock(7, 'W001402385', 34767, 'other@example.com', '2026-11-23 16:40:16');
+        $quoteMock = $this->buildOwnedQuoteMock(4189563, 90483, 'shopper@example.com', '2026-12-08 11:00:00');
+        $this->setupOrderCollection(4189563, 1, $orderMock);
+
+        $this->assertNull($this->helper->findOrderByQuoteId(4189563, $quoteMock));
+    }
+
+    public function testOrderBelongsToQuoteUsesBillingEmailForGuests(): void
+    {
+        $order = $this->buildOrderMock(7, 'W001402385', null, 'other@example.com', '2026-12-08 12:00:00');
+        $quote = $this->buildOwnedQuoteMock(4189563, null, null, '2026-12-08 11:00:00', 'shopper@example.com');
+
+        $this->assertFalse($this->helper->orderBelongsToQuote($order, $quote));
+    }
+
+    public function testOrderBelongsToQuoteWhenSameCustomerIdHasADifferentEmail(): void
+    {
+        $order = $this->buildOrderMock(7, 'W001369548', 90483, 'old@example.com', '2026-12-08 12:00:00');
+        $quote = $this->buildOwnedQuoteMock(4189563, 90483, 'new@example.com', '2026-12-08 11:00:00');
+
+        $this->assertTrue($this->helper->orderBelongsToQuote($order, $quote));
+    }
+
+    public function testOrderBelongsToQuoteRejectsAnOrderOlderThanTheQuote(): void
+    {
+        $order = $this->buildOrderMock(7, 'W001369548', 90483, 'a@example.com', '2026-11-01 00:00:00');
+        $quote = $this->buildOwnedQuoteMock(4189563, 90483, 'a@example.com', '2026-12-08 11:00:00');
+
+        $this->assertFalse($this->helper->orderBelongsToQuote($order, $quote));
     }
 
     /**
@@ -242,16 +277,62 @@ class QuoteAccessTest extends TestCase
         return $collectionMock;
     }
 
-    /** @return Order|MockObject */
-    private function buildOrderMock(int $id, string $incrementId)
+    /**
+     * @param int|string|null $customerId
+     * @param string|null $customerEmail
+     * @param string|null $createdAt
+     * @return Order|MockObject
+     */
+    private function buildOrderMock(int $id, string $incrementId, $customerId = null, $customerEmail = null, $createdAt = null)
     {
         $orderMock = $this->getMockBuilder(Order::class)
             ->disableOriginalConstructor()
-            ->onlyMethods(['getId', 'getIncrementId'])
+            ->onlyMethods(['getId', 'getIncrementId', 'getCustomerId', 'getCustomerEmail', 'getCreatedAt'])
             ->getMock();
         $orderMock->method('getId')->willReturn($id);
         $orderMock->method('getIncrementId')->willReturn($incrementId);
+        $orderMock->method('getCustomerId')->willReturn($customerId);
+        $orderMock->method('getCustomerEmail')->willReturn($customerEmail);
+        $orderMock->method('getCreatedAt')->willReturn($createdAt);
         return $orderMock;
+    }
+
+    /**
+     * @param int|string|null $customerId
+     * @param string|null $customerEmail
+     * @param string|null $createdAt
+     * @param string|null $billingEmail
+     * @return Quote|MockObject
+     */
+    private function buildOwnedQuoteMock(
+        int $id,
+        $customerId,
+        $customerEmail,
+        $createdAt,
+        $billingEmail = null
+    ) {
+        $quoteMock = $this->getMockBuilder(Quote::class)
+            ->disableOriginalConstructor()
+            ->onlyMethods(['getId', 'getBillingAddress', 'getShippingAddress', 'getCreatedAt'])
+            ->addMethods(['getCustomerId', 'getCustomerEmail'])
+            ->getMock();
+        $quoteMock->method('getId')->willReturn($id);
+        $quoteMock->method('getCustomerId')->willReturn($customerId);
+        $quoteMock->method('getCustomerEmail')->willReturn($customerEmail);
+        $quoteMock->method('getCreatedAt')->willReturn($createdAt);
+
+        $billing = null;
+        if ($billingEmail !== null) {
+            $billing = $this->getMockBuilder(\Magento\Quote\Model\Quote\Address::class)
+                ->disableOriginalConstructor()
+                ->onlyMethods(['getEmail'])
+                ->getMock();
+            $billing->method('getEmail')->willReturn($billingEmail);
+        }
+        $quoteMock->method('getBillingAddress')->willReturn($billing);
+        $quoteMock->method('getShippingAddress')->willReturn(null);
+
+        return $quoteMock;
     }
 
     private function setupMask(?int $realQuoteId): void
