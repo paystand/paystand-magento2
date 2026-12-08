@@ -110,6 +110,69 @@ class CreateOrderFromQuoteTest extends TestCase
         $this->set('quoteAccess', $quoteAccess);
     }
 
+    public function testCreateOrderFromQuoteRefusesAfterForeignOrderIgnore(): void
+    {
+        $this->set('ignoredForeignOrder', true);
+        $this->cartManagementMock->expects($this->never())->method('placeOrder');
+
+        $result = $this->invoke($this->buildInitialQuote(42), 'posted', 'pay-foreign');
+
+        $this->assertNull($result);
+        $prop = new \ReflectionProperty(Paystand::class, 'lastRescueFailure');
+        $prop->setAccessible(true);
+        $failure = $prop->getValue($this->controller);
+        $this->assertTrue(!empty($failure['terminal']));
+        $this->assertSame('foreign order on shared quote_id', $failure['message']);
+    }
+
+    public function testAcceptFoundOrderKeepsPriorOrderWhenPaymentAlreadySettled(): void
+    {
+        $quote = $this->buildInitialQuote(42);
+        $order = $this->buildOrder(7, 'W001402385');
+
+        $quoteAccess = $this->getMockBuilder(\PayStand\PayStandMagento\Helper\QuoteAccess::class)
+            ->disableOriginalConstructor()
+            ->getMock();
+        $quoteAccess->method('orderBelongsToQuote')->willReturn(false);
+        $quoteAccess->method('orderCarriesPaymentId')->with($order, 'pay-prior')->willReturn(true);
+        $quoteAccess->expects($this->once())
+            ->method('reportForeignOrder')
+            ->with($quote, $order, 'webhook quote ID prior payment');
+        $this->set('quoteAccess', $quoteAccess);
+        $this->set('currentDeliveryPaymentId', 'pay-prior');
+        $this->set('ignoredForeignOrder', false);
+
+        $method = new \ReflectionMethod(Paystand::class, 'acceptFoundOrder');
+        $method->setAccessible(true);
+
+        $this->assertTrue($method->invoke($this->controller, $order, $quote, 'quote ID'));
+        $this->assertFalse($this->read('ignoredForeignOrder'));
+    }
+
+    public function testAcceptFoundOrderIgnoresForeignOrderWithoutMatchingPayment(): void
+    {
+        $quote = $this->buildInitialQuote(42);
+        $order = $this->buildOrder(7, 'W001402385');
+
+        $quoteAccess = $this->getMockBuilder(\PayStand\PayStandMagento\Helper\QuoteAccess::class)
+            ->disableOriginalConstructor()
+            ->getMock();
+        $quoteAccess->method('orderBelongsToQuote')->willReturn(false);
+        $quoteAccess->method('orderCarriesPaymentId')->willReturn(false);
+        $quoteAccess->expects($this->once())
+            ->method('reportForeignOrder')
+            ->with($quote, $order, 'webhook quote ID');
+        $this->set('quoteAccess', $quoteAccess);
+        $this->set('currentDeliveryPaymentId', 'pay-other');
+        $this->set('ignoredForeignOrder', false);
+
+        $method = new \ReflectionMethod(Paystand::class, 'acceptFoundOrder');
+        $method->setAccessible(true);
+
+        $this->assertFalse($method->invoke($this->controller, $order, $quote, 'quote ID'));
+        $this->assertTrue($this->read('ignoredForeignOrder'));
+    }
+
     /**
      * placeOrder collects totals itself. A second collect could clear the shipping method.
      */

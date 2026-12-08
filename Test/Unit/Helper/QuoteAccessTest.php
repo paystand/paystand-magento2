@@ -245,6 +245,35 @@ class QuoteAccessTest extends TestCase
         $this->assertFalse($this->helper->orderBelongsToQuote($order, $quote));
     }
 
+    public function testOrderBelongsToQuoteRejectsIdentifiedOrderOnAnonymousCart(): void
+    {
+        $order = $this->buildOrderMock(7, 'W001402385', 34767, 'other@example.com', '2026-12-08 12:00:00');
+        $quote = $this->buildOwnedQuoteMock(4189563, null, null, '2026-12-08 11:00:00');
+
+        $this->assertFalse($this->helper->orderBelongsToQuote($order, $quote));
+    }
+
+    public function testOrderCarriesPaymentIdMatchesLastTransId(): void
+    {
+        $payment = $this->getMockBuilder(\Magento\Sales\Model\Order\Payment::class)
+            ->disableOriginalConstructor()
+            ->onlyMethods(['getLastTransId', 'getTransactionId', 'getAdditionalInformation'])
+            ->getMock();
+        $payment->method('getLastTransId')->willReturn('pay-abc');
+        $payment->method('getTransactionId')->willReturn(null);
+        $payment->method('getAdditionalInformation')->willReturn(null);
+
+        $order = $this->getMockBuilder(Order::class)
+            ->disableOriginalConstructor()
+            ->onlyMethods(['getPayment'])
+            ->getMock();
+        $order->method('getPayment')->willReturn($payment);
+
+        $this->assertTrue($this->helper->orderCarriesPaymentId($order, 'pay-abc'));
+        $this->assertFalse($this->helper->orderCarriesPaymentId($order, 'pay-other'));
+        $this->assertFalse($this->helper->orderCarriesPaymentId($order, ''));
+    }
+
     /**
      * The query is checked, not just stubbed, so a dropped filter or a reversed sort fails.
      *

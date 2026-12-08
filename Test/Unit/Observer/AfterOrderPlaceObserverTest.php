@@ -2,6 +2,7 @@
 
 namespace PayStand\PayStandMagento\Test\Unit\Observer;
 
+use PayStand\PayStandMagento\Helper\QuoteAccess;
 use PayStand\PayStandMagento\Model\PaymentAmountGate;
 use PayStand\PayStandMagento\Model\PaystandPaymentReader;
 use Magento\Quote\Model\QuoteIdMaskFactory;
@@ -49,6 +50,9 @@ class AfterOrderPlaceObserverTest extends TestCase
     /** @var QuoteIdMaskFactory|MockObject */
     protected $quoteIdMaskFactoryMock;
 
+    /** @var QuoteAccess|MockObject */
+    protected $quoteAccessMock;
+
     protected function setUp(): void
     {
         $this->loggerMock = $this->getMockBuilder(LoggerInterface::class)
@@ -73,7 +77,18 @@ class AfterOrderPlaceObserverTest extends TestCase
             ->onlyMethods(['create'])
             ->getMock();
 
-        $this->observer = new AfterOrderPlaceObserver(
+        $this->quoteAccessMock = $this->getMockBuilder(QuoteAccess::class)
+            ->disableOriginalConstructor()
+            ->getMock();
+        $this->quoteAccessMock->method('findOrderByPaystandPaymentId')->willReturn(null);
+        $this->quoteAccessMock->method('newestOrderForQuoteId')->willReturn(null);
+
+        $this->observer = $this->buildObserver($this->quoteAccessMock);
+    }
+
+    private function buildObserver(QuoteAccess $quoteAccess): AfterOrderPlaceObserver
+    {
+        return new AfterOrderPlaceObserver(
             $this->loggerMock,
             $this->scopeConfigMock,
             $this->getMockBuilder(BuilderInterface::class)->getMockForAbstractClass(),
@@ -86,7 +101,8 @@ class AfterOrderPlaceObserverTest extends TestCase
             $this->orderRepositoryMock,
             new PaymentAmountGate($this->loggerMock),
             $this->paymentReaderMock,
-            $this->quoteIdMaskFactoryMock
+            $this->quoteIdMaskFactoryMock,
+            $quoteAccess
         );
     }
 
@@ -145,6 +161,30 @@ class AfterOrderPlaceObserverTest extends TestCase
         $this->assertNotContains(Order::STATE_PROCESSING, $this->placeOrderStates());
     }
 
+    public function testPaymentAlreadySettledOnAForeignOrderLeavesTheOrderPending(): void
+    {
+        $foreign = $this->getMockBuilder(Order::class)
+            ->disableOriginalConstructor()
+            ->getMock();
+        $foreign->method('getId')->willReturn(7);
+        $foreign->method('getIncrementId')->willReturn('W001402385');
+
+        $this->quoteAccessMock = $this->getMockBuilder(QuoteAccess::class)
+            ->disableOriginalConstructor()
+            ->getMock();
+        $this->quoteAccessMock->method('findOrderByPaystandPaymentId')->with('pay-1')->willReturn($foreign);
+        $this->quoteAccessMock->method('orderBelongsToQuote')->with($foreign, $this->anything())->willReturn(false);
+        $this->quoteAccessMock->expects($this->once())
+            ->method('reportForeignOrder')
+            ->with($this->anything(), $foreign, 'order place confirm');
+        $this->observer = $this->buildObserver($this->quoteAccessMock);
+
+        $this->paymentReaderMock->method('read')->with('pay-1', 'tok-1')
+            ->willReturn(PaymentRead::found(self::payment('42')));
+
+        $this->assertNotContains(Order::STATE_PROCESSING, $this->placeOrderStates());
+    }
+
     public function testUnreadablePaymentLeavesTheOrderPending(): void
     {
         $this->paymentReaderMock->method('read')->willReturn(PaymentRead::failed('http_500'));
@@ -195,6 +235,8 @@ class AfterOrderPlaceObserverTest extends TestCase
         $order = $this->getMockBuilder(Order::class)
             ->disableOriginalConstructor()
             ->getMock();
+        // Null id keeps createTransaction from running in these unit tests.
+        $order->method('getId')->willReturn(null);
         $order->method('getQuoteId')->willReturn(42);
         $order->method('getPayment')->willReturn($orderPayment);
         $this->orderRepositoryMock->method('get')->willReturn($order);

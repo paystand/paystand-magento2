@@ -200,11 +200,13 @@ class QuoteAccess
     }
 
     /**
-     * True when the order is not proven to belong to a different cart/customer.
+     * True when the order is proven to belong to this cart/customer.
      *
      * Same customer id still counts when the email changed. Different emails, or
      * different customer ids, do not. An order older than the quote cannot be
-     * from this cart. Missing identity keeps the old match, except the age rule.
+     * from this cart. An anonymous cart does not match an identified order
+     * (shared quote_id risk). Only when both sides lack identity does the age
+     * rule alone decide.
      *
      * @param Order $order
      * @param \Magento\Quote\Api\Data\CartInterface|\Magento\Quote\Model\Quote $quote
@@ -220,22 +222,99 @@ class QuoteAccess
 
         $orderCustomerId = (int)$order->getCustomerId();
         $quoteCustomerId = (int)$quote->getCustomerId();
-        if ($orderCustomerId > 0 && $quoteCustomerId > 0 && $orderCustomerId === $quoteCustomerId) {
-            return true;
+        if ($orderCustomerId > 0 && $quoteCustomerId > 0) {
+            return $orderCustomerId === $quoteCustomerId;
         }
 
         $orderEmail = strtolower(trim((string)$order->getCustomerEmail()));
         $quoteEmail = $this->resolveQuoteCustomerEmail($quote);
-        if ($orderEmail !== '' && $quoteEmail !== '' && $orderEmail !== $quoteEmail) {
-            return false;
+        if ($orderEmail !== '' && $quoteEmail !== '') {
+            return $orderEmail === $quoteEmail;
         }
 
-        // Same customer id already returned. Any remaining pair of ids is a mismatch.
-        if ($orderCustomerId > 0 && $quoteCustomerId > 0) {
+        $quoteHasIdentity = $quoteCustomerId > 0 || $quoteEmail !== '';
+        $orderHasIdentity = $orderCustomerId > 0 || $orderEmail !== '';
+        if (!$quoteHasIdentity && $orderHasIdentity) {
             return false;
         }
 
         return true;
+    }
+
+    /**
+     * True when this Magento order already carries the Paystand payment id.
+     */
+    public function orderCarriesPaymentId(Order $order, string $paymentId): bool
+    {
+        if ($paymentId === '') {
+            return false;
+        }
+
+        try {
+            $payment = $order->getPayment();
+        } catch (\Throwable $e) {
+            return false;
+        }
+        if (!$payment) {
+            return false;
+        }
+
+        $candidates = [
+            (string)$payment->getLastTransId(),
+            (string)$payment->getTransactionId(),
+            (string)$payment->getAdditionalInformation('paystand_payment_id'),
+            (string)$payment->getAdditionalInformation('paystand_transaction_id'),
+        ];
+
+        return in_array($paymentId, $candidates, true);
+    }
+
+    /**
+     * Newest sales order for this quote id, with no ownership filter.
+     *
+     * @return Order|null
+     */
+    public function newestOrderForQuoteId(int $quoteId)
+    {
+        return $this->loadNewestOrderForQuoteId($quoteId);
+    }
+
+    /**
+     * Order whose payment last_trans_id is this Paystand payment id, if any.
+     *
+     * @return Order|null
+     */
+    public function findOrderByPaystandPaymentId(string $paymentId)
+    {
+        if ($paymentId === '') {
+            return null;
+        }
+
+        try {
+            $collection = $this->orderCollectionFactory->create();
+            $paymentTable = $collection->getTable('sales_order_payment');
+            $collection->getSelect()
+                ->join(
+                    ['pspay' => $paymentTable],
+                    'main_table.entity_id = pspay.parent_id',
+                    []
+                )
+                ->where('pspay.last_trans_id = ?', $paymentId)
+                ->order('main_table.entity_id DESC')
+                ->limit(1);
+
+            $order = $collection->getFirstItem();
+            if ($order && $order->getId()) {
+                return $order;
+            }
+        } catch (\Exception $e) {
+            $this->logger->error(
+                'QUOTEACCESS >>>>>> Error looking up order by payment id: ' . $e->getMessage(),
+                ['payment_id' => $paymentId]
+            );
+        }
+
+        return null;
     }
 
     /**
@@ -251,7 +330,7 @@ class QuoteAccess
      */
     public function findOrderByQuoteId(int $quoteId, $quote = null)
     {
-        $order = $this->loadNewestOrderForQuoteId($quoteId);
+        $order = $this->newestOrderForQuoteId($quoteId);
         if (!$order) {
             return null;
         }
@@ -299,23 +378,26 @@ class QuoteAccess
     }
 
     /**
+     * Magento log + CloudLogger when a shared quote_id pointed at another customer's order.
+     *
      * @param \Magento\Quote\Api\Data\CartInterface|\Magento\Quote\Model\Quote $quote
      * @param Order $order
+     * @param string $via Lookup path for the Magento warning (checkout, webhook, …)
      * @return void
      */
-    private function reportForeignOrder($quote, Order $order): void
+    public function reportForeignOrder($quote, Order $order, string $via = 'quote lookup'): void
     {
         $incrementId = (string)$order->getIncrementId();
         $this->logger->warning(
-            'QUOTEACCESS >>>>>> Ignored order for a different customer.'
-            . ' quote_id=' . $quote->getId()
+            'QUOTEACCESS >>>>>> Ignored order for a different customer via ' . $via
+            . '. quote_id=' . $quote->getId()
             . ' increment_id=' . $incrementId
         );
 
         try {
             CloudLogger::ship(CloudLogger::EVENT_RECHARGE_GUARD_MISMATCH, [
                 'quote_id'      => (string)$quote->getId(),
-                'error_message' => 'increment_id=' . $incrementId,
+                'error_message' => 'increment_id=' . $incrementId . ' via=' . $via,
             ]);
         } catch (\Throwable $e) {
             // Telemetry must never disturb checkout or the webhook.

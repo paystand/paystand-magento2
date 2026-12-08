@@ -130,6 +130,23 @@ class Paystand extends \Magento\Framework\App\Action\Action
     private $lastRescueFailure = null;
 
     /**
+     * findOrder saw an order on this quote_id that belongs to another customer, and
+     * the delivery's payment is not already on that order. Rescue must not place a
+     * second order or stamp the payment onto the reassigned cart (PHD-50255).
+     *
+     * @var bool
+     */
+    private $ignoredForeignOrder = false;
+
+    /**
+     * Paystand payment id for the current webhook delivery. Used to decide whether a
+     * foreign order on a shared quote_id is still the right order to update.
+     *
+     * @var string
+     */
+    private $currentDeliveryPaymentId = '';
+
+    /**
      * Why the last status read returned null. Included in rescue_status_unverified.
      *
      * @var string|null
@@ -312,13 +329,15 @@ class Paystand extends \Magento\Framework\App\Action\Action
             return $result;
         }
 
+        $this->ignoredForeignOrder = false;
+        $this->currentDeliveryPaymentId = $this->deliveredPaymentId($json);
         $this->recordPaymentOnQuote($quote, $json);
 
         $order = $this->waitForOrder($quote);
 
-        // No order after the retries, but the payment is captured. Create the order
-        // server-side from the paid quote.
-        if (!$order || !$order->getId()) {
+        // No owned order after the retries: create from the paid quote. createOrderFromQuote
+        // refuses when a foreign order was ignored (shared quote_id / PHD-50255).
+        if (!$this->orderExists($order)) {
             $order = $this->createOrderFromQuote($quote, $json);
         }
 
@@ -584,6 +603,19 @@ class Paystand extends \Magento\Framework\App\Action\Action
         $paymentId = $this->deliveredPaymentId($json);
         $isCaptured = in_array($this->deliveredStatus($json), PaymentStatus::CAPTURED_STATUSES, true);
         if ($paymentId === '' || !$isCaptured) {
+            return;
+        }
+
+        // Shared quote_id: do not stamp the prior customer's payment onto the new cart.
+        $prior = $this->quoteAccess->newestOrderForQuoteId((int)$quote->getId());
+        if ($prior
+            && !$this->quoteAccess->orderBelongsToQuote($prior, $quote)
+            && $this->quoteAccess->orderCarriesPaymentId($prior, $paymentId)
+        ) {
+            $this->_logger->warning(
+                '>>>>> PAYSTAND-WEBHOOK: Skipping payment stamp on quote ' . $quote->getId()
+                . ': payment ' . $paymentId . ' already belongs to order ' . $prior->getIncrementId()
+            );
             return;
         }
 
@@ -1101,6 +1133,24 @@ class Paystand extends \Magento\Framework\App\Action\Action
     }
 
     /**
+     * Record why rescue must not place on a shared quote_id and return null.
+     *
+     * @return null
+     */
+    private function refuseForeignRescue(int $quoteId)
+    {
+        $this->lastRescueFailure = [
+            'terminal' => true,
+            'message'  => 'foreign order on shared quote_id',
+        ];
+        $this->_logger->warning(
+            '>>>>> PAYSTAND-WEBHOOK: Refusing createOrderFromQuote for quote ' . $quoteId
+            . ': foreign order was ignored for this delivery'
+        );
+        return null;
+    }
+
+    /**
      * Keep an order only when it belongs to this cart. A shared quote id can
      * point at another customer's order (PHD-50255 / PROD-17225).
      *
@@ -1122,11 +1172,19 @@ class Paystand extends \Magento\Framework\App\Action\Action
             return true;
         }
 
-        $this->_logger->warning(
-            '>>>>> PAYSTAND-WEBHOOK: Ignored order for a different customer via ' . $via
-            . '. quote_id=' . $quote->getId()
-            . ' increment_id=' . $order->getIncrementId()
-        );
+        // Shared quote_id: Magento reused the cart. A retry for the prior payment must
+        // still update that prior order — never look like "no order" and rescue-place.
+        if ($this->quoteAccess->orderCarriesPaymentId($order, $this->currentDeliveryPaymentId)) {
+            $this->quoteAccess->reportForeignOrder($quote, $order, 'webhook ' . $via . ' prior payment');
+            $this->_logger->warning(
+                '>>>>> PAYSTAND-WEBHOOK: Attaching delivery to prior order on shared quote via '
+                . $via . ': ' . $order->getIncrementId()
+            );
+            return true;
+        }
+
+        $this->ignoredForeignOrder = true;
+        $this->quoteAccess->reportForeignOrder($quote, $order, 'webhook ' . $via);
         return false;
     }
 
@@ -1144,6 +1202,10 @@ class Paystand extends \Magento\Framework\App\Action\Action
         $quoteId = $quote ? (int)$quote->getId() : 0;
         if ($quoteId <= 0) {
             return null;
+        }
+
+        if ($this->ignoredForeignOrder) {
+            return $this->refuseForeignRescue($quoteId);
         }
 
         // Only a status that newOrderStatus() maps to STATE_PROCESSING creates an order. The

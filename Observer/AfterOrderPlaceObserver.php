@@ -17,6 +17,7 @@ use Magento\Sales\Model\ResourceModel\Order\Invoice\CollectionFactory;
 use Magento\Quote\Model\QuoteFactory;
 use Magento\Quote\Api\CartRepositoryInterface;
 use Magento\Sales\Api\OrderRepositoryInterface;
+use PayStand\PayStandMagento\Helper\QuoteAccess;
 use PayStand\PayStandMagento\Model\PaymentAmountGate;
 use PayStand\PayStandMagento\Model\PaymentRead;
 use PayStand\PayStandMagento\Model\PaystandPaymentReader;
@@ -63,6 +64,9 @@ class AfterOrderPlaceObserver implements ObserverInterface
     /** @var QuoteIdMaskFactory */
     private $quoteIdMaskFactory;
 
+    /** @var QuoteAccess */
+    private $quoteAccess;
+
     /**
      * PayStand configuration paths
      */
@@ -95,7 +99,8 @@ class AfterOrderPlaceObserver implements ObserverInterface
         OrderRepositoryInterface $orderRepository,
         PaymentAmountGate $amountGate,
         PaystandPaymentReader $paymentReader,
-        QuoteIdMaskFactory $quoteIdMaskFactory
+        QuoteIdMaskFactory $quoteIdMaskFactory,
+        QuoteAccess $quoteAccess
     ) {
         $this->_logger = $logger;
         $this->scopeConfig = $scopeConfig;
@@ -110,6 +115,7 @@ class AfterOrderPlaceObserver implements ObserverInterface
         $this->amountGate = $amountGate;
         $this->paymentReader = $paymentReader;
         $this->quoteIdMaskFactory = $quoteIdMaskFactory;
+        $this->quoteAccess = $quoteAccess;
     }
 
     /**
@@ -469,7 +475,7 @@ class AfterOrderPlaceObserver implements ObserverInterface
                 return PaymentRead::failed('no_quote');
             }
 
-            $confirmed = $this->readRecordedPayment($quote);
+            $confirmed = $this->readRecordedPayment($quote, $order);
             if (!$confirmed->isFound()) {
                 $this->logUnconfirmedPayment($quote, $confirmed->failure());
             }
@@ -500,11 +506,13 @@ class AfterOrderPlaceObserver implements ObserverInterface
 
     /**
      * Reads the payment that checkout recorded on the quote. The browser's status is not
-     * trusted, and a payment made for another cart is refused.
+     * trusted, and a payment made for another cart — or already settled on another
+     * customer's order — is refused.
      *
      * @param \Magento\Quote\Model\Quote $quote
+     * @param \Magento\Sales\Model\Order $order Order being placed
      */
-    private function readRecordedPayment($quote): PaymentRead
+    private function readRecordedPayment($quote, $order): PaymentRead
     {
         $paymentId = (string)$quote->getData('paystand_payment_id');
         if ($paymentId === '') {
@@ -512,7 +520,7 @@ class AfterOrderPlaceObserver implements ObserverInterface
         }
 
         $read = $this->paymentReader->read($paymentId, (string)$this->paymentReader->accessToken());
-        if ($read->isFound() && !$this->isPaymentForQuote($read->payment(), $quote)) {
+        if ($read->isFound() && !$this->isPaymentForQuote($read->payment(), $quote, $order)) {
             return PaymentRead::failed('quote_mismatch');
         }
         return $read;
@@ -520,22 +528,102 @@ class AfterOrderPlaceObserver implements ObserverInterface
 
     /**
      * Paystand stores the masked quote id for guests and the quote id for customers.
+     * Quote-id equality alone is not enough after Magento reuses a quote_id: refuse a
+     * payment that already settled another customer's order.
      *
      * @param array<string, mixed> $payment
      * @param \Magento\Quote\Model\Quote $quote
+     * @param \Magento\Sales\Model\Order $order Order being placed
      */
-    private function isPaymentForQuote(array $payment, $quote): bool
+    private function isPaymentForQuote(array $payment, $quote, $order): bool
+    {
+        if (!$this->paymentMatchesQuoteMeta($payment, $quote)) {
+            return false;
+        }
+
+        $foreign = $this->foreignOrderAlreadySettledWithPayment($payment, $quote, $order);
+        if (!$foreign) {
+            return true;
+        }
+
+        $paymentId = (string)($payment['id'] ?? '');
+        $this->_logger->warning(
+            '>>>>> PAYSTAND-ORDER-OBSERVER: Refusing payment ' . $paymentId
+            . ' for quote ' . $quote->getId() . ': already settled on order ' . $foreign->getIncrementId()
+        );
+        try {
+            $this->quoteAccess->reportForeignOrder($quote, $foreign, 'order place confirm');
+        } catch (\Throwable $e) {
+            // Telemetry must not stop placeOrder.
+        }
+        return false;
+    }
+
+    /**
+     * @param array<string, mixed> $payment
+     * @param \Magento\Quote\Model\Quote $quote
+     */
+    private function paymentMatchesQuoteMeta(array $payment, $quote): bool
     {
         $paidQuote = (string)($payment['meta']['quote'] ?? '');
-        $quoteId = (string)$quote->getId();
         if ($paidQuote === '') {
             return false;
         }
+
+        $quoteId = (string)$quote->getId();
         if ($paidQuote === $quoteId) {
             return true;
         }
+
         $maskedId = (string)$this->quoteIdMaskFactory->create()->load($quoteId, 'quote_id')->getMaskedId();
         return $maskedId !== '' && $paidQuote === $maskedId;
+    }
+
+    /**
+     * Another customer's order that already carries this Paystand payment, if any.
+     *
+     * @param array<string, mixed> $payment
+     * @param \Magento\Quote\Model\Quote $quote
+     * @param \Magento\Sales\Model\Order $order Order being placed
+     * @return \Magento\Sales\Model\Order|null
+     */
+    private function foreignOrderAlreadySettledWithPayment(array $payment, $quote, $order)
+    {
+        $paymentId = (string)($payment['id'] ?? '');
+        $settled = $this->quoteAccess->findOrderByPaystandPaymentId($paymentId);
+        if (!$settled) {
+            $settled = $this->priorQuoteOrderCarryingPayment((int)$quote->getId(), $quote, $order, $paymentId);
+        }
+
+        if (!$settled || (int)$settled->getId() === (int)$order->getId()) {
+            return null;
+        }
+        if ($this->quoteAccess->orderBelongsToQuote($settled, $quote)) {
+            return null;
+        }
+        return $settled;
+    }
+
+    /**
+     * Shared quote_id fallback when last_trans_id is not yet indexed on the prior order.
+     *
+     * @param \Magento\Quote\Model\Quote $quote
+     * @param \Magento\Sales\Model\Order $order
+     * @return \Magento\Sales\Model\Order|null
+     */
+    private function priorQuoteOrderCarryingPayment(int $quoteId, $quote, $order, string $paymentId)
+    {
+        $prior = $this->quoteAccess->newestOrderForQuoteId($quoteId);
+        if (!$prior || (int)$prior->getId() === (int)$order->getId()) {
+            return null;
+        }
+        if ($this->quoteAccess->orderBelongsToQuote($prior, $quote)) {
+            return null;
+        }
+        if (!$this->quoteAccess->orderCarriesPaymentId($prior, $paymentId)) {
+            return null;
+        }
+        return $prior;
     }
 
     /**
