@@ -157,6 +157,83 @@ class QuotePaymentStatusTest extends TestCase
         $this->assertSame('W001369548', $this->captured['incrementId']);
     }
 
+    public function testNotPaidWhenOrderEmailBelongsToAnotherCustomer(): void
+    {
+        $this->requestMock->method('getParam')->with('quote')->willReturn('4189563');
+        $this->quoteAccessMock->method('getAuthorizedQuote')->willReturn(
+            $this->buildQuoteMock(4189563, null, null, 'shopper@example.com')
+        );
+        $this->quoteAccessMock->method('findOrderByQuoteId')->willReturn(
+            $this->buildOrderMock(7, 'W001402385', null, 'other.customer@example.com')
+        );
+        $this->loggerMock->expects($this->once())
+            ->method('warning')
+            ->with($this->logicalAnd(
+                $this->stringContains('quote_id=4189563'),
+                $this->stringContains('increment_id=W001402385'),
+                $this->logicalNot($this->stringContains('other.customer@example.com'))
+            ));
+
+        $this->controller->execute();
+
+        $this->assertFalse($this->captured['alreadyPaid']);
+        $this->assertFalse($this->captured['orderExists']);
+        $this->assertNull($this->captured['incrementId']);
+    }
+
+    public function testNotPaidWhenOrderCustomerIdBelongsToAnotherCustomer(): void
+    {
+        $this->requestMock->method('getParam')->with('quote')->willReturn('4189563');
+        $this->quoteAccessMock->method('getAuthorizedQuote')->willReturn(
+            $this->buildQuoteMock(4189563, null, 90483, null)
+        );
+        $this->quoteAccessMock->method('findOrderByQuoteId')->willReturn(
+            $this->buildOrderMock(7, 'W001402385', 34767, null)
+        );
+
+        $this->controller->execute();
+
+        $this->assertFalse($this->captured['alreadyPaid']);
+        $this->assertFalse($this->captured['orderExists']);
+        $this->assertNull($this->captured['incrementId']);
+    }
+
+    public function testAlreadyPaidWhenSameCustomerIdHasADifferentEmail(): void
+    {
+        $this->requestMock->method('getParam')->with('quote')->willReturn('4189563');
+        $this->quoteAccessMock->method('getAuthorizedQuote')->willReturn(
+            $this->buildQuoteMock(4189563, null, 90483, 'new@example.com')
+        );
+        $this->quoteAccessMock->method('findOrderByQuoteId')->willReturn(
+            $this->buildOrderMock(7, 'W001369548', 90483, 'old@example.com')
+        );
+        $this->loggerMock->expects($this->never())->method('warning');
+
+        $this->controller->execute();
+
+        $this->assertTrue($this->captured['alreadyPaid']);
+        $this->assertTrue($this->captured['orderExists']);
+        $this->assertSame('W001369548', $this->captured['incrementId']);
+    }
+
+    public function testPaymentIdStillBlocksWhenOrderBelongsToAnotherCustomer(): void
+    {
+        $this->requestMock->method('getParam')->with('quote')->willReturn('4189563');
+        $this->quoteAccessMock->method('getAuthorizedQuote')->willReturn(
+            $this->buildQuoteMock(4189563, 'lrawr60sjqaklyui6a84tcvh', null, 'shopper@example.com')
+        );
+        $this->quoteAccessMock->method('findOrderByQuoteId')->willReturn(
+            $this->buildOrderMock(7, 'W001402385', null, 'other.customer@example.com')
+        );
+
+        $this->controller->execute();
+
+        $this->assertTrue($this->captured['alreadyPaid']);
+        $this->assertSame('lrawr60sjqaklyui6a84tcvh', $this->captured['paymentId']);
+        $this->assertFalse($this->captured['orderExists']);
+        $this->assertNull($this->captured['incrementId']);
+    }
+
     public function testNotPaidWhenNoPaymentAndNoOrder(): void
     {
         $this->requestMock->method('getParam')->with('quote')->willReturn('4189563');
@@ -272,17 +349,40 @@ class QuotePaymentStatusTest extends TestCase
 
     /**
      * @param string|null $paymentId
+     * @param int|string|null $customerId
+     * @param string|null $customerEmail
      * @return Quote|MockObject
      */
-    private function buildQuoteMock(int $id, $paymentId)
+    private function buildQuoteMock(int $id, $paymentId, $customerId = null, $customerEmail = null)
     {
         $quoteMock = $this->getMockBuilder(Quote::class)
             ->disableOriginalConstructor()
             ->onlyMethods(['getId', 'getData'])
+            ->addMethods(['getCustomerId', 'getCustomerEmail'])
             ->getMock();
         $quoteMock->method('getId')->willReturn($id);
         $quoteMock->method('getData')->with('paystand_payment_id')->willReturn($paymentId);
+        $quoteMock->method('getCustomerId')->willReturn($customerId);
+        $quoteMock->method('getCustomerEmail')->willReturn($customerEmail);
         return $quoteMock;
+    }
+
+    /**
+     * @param int|string|null $customerId
+     * @param string|null $customerEmail
+     * @return Order|MockObject
+     */
+    private function buildOrderMock($id, $incrementId, $customerId = null, $customerEmail = null)
+    {
+        $orderMock = $this->getMockBuilder(Order::class)
+            ->disableOriginalConstructor()
+            ->onlyMethods(['getId', 'getIncrementId', 'getCustomerId', 'getCustomerEmail'])
+            ->getMock();
+        $orderMock->method('getId')->willReturn($id);
+        $orderMock->method('getIncrementId')->willReturn($incrementId);
+        $orderMock->method('getCustomerId')->willReturn($customerId);
+        $orderMock->method('getCustomerEmail')->willReturn($customerEmail);
+        return $orderMock;
     }
 
     /** @param mixed $value */
