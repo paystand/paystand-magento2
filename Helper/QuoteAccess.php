@@ -276,41 +276,19 @@ class QuoteAccess
      */
     public function newestOrderForQuoteId(int $quoteId)
     {
-        return $this->loadNewestOrderForQuoteId($quoteId);
-    }
-
-    /**
-     * Order whose payment last_trans_id is this Paystand payment id, if any.
-     *
-     * @return Order|null
-     */
-    public function findOrderByPaystandPaymentId(string $paymentId)
-    {
-        if ($paymentId === '') {
-            return null;
-        }
-
         try {
-            $collection = $this->orderCollectionFactory->create();
-            $paymentTable = $collection->getTable('sales_order_payment');
-            $collection->getSelect()
-                ->join(
-                    ['pspay' => $paymentTable],
-                    'main_table.entity_id = pspay.parent_id',
-                    []
-                )
-                ->where('pspay.last_trans_id = ?', $paymentId)
-                ->order('main_table.entity_id DESC')
-                ->limit(1);
+            $collection = $this->orderCollectionFactory->create()
+                ->addFieldToFilter('quote_id', $quoteId)
+                ->setOrder('entity_id', 'DESC')
+                ->setPageSize(1);
 
-            $order = $collection->getFirstItem();
-            if ($order && $order->getId()) {
-                return $order;
+            if ($collection->getSize() > 0) {
+                return $collection->getFirstItem();
             }
         } catch (\Exception $e) {
             $this->logger->error(
-                'QUOTEACCESS >>>>>> Error looking up order by payment id: ' . $e->getMessage(),
-                ['payment_id' => $paymentId]
+                'QUOTEACCESS >>>>>> Error looking up order by quote id: ' . $e->getMessage(),
+                ['quote_id' => $quoteId]
             );
         }
 
@@ -349,31 +327,6 @@ class QuoteAccess
         }
 
         $this->reportForeignOrder($quote, $order);
-        return null;
-    }
-
-    /**
-     * @param int $quoteId
-     * @return Order|null
-     */
-    private function loadNewestOrderForQuoteId(int $quoteId)
-    {
-        try {
-            $collection = $this->orderCollectionFactory->create()
-                ->addFieldToFilter('quote_id', $quoteId)
-                ->setOrder('entity_id', 'DESC')
-                ->setPageSize(1);
-
-            if ($collection->getSize() > 0) {
-                return $collection->getFirstItem();
-            }
-        } catch (\Exception $e) {
-            $this->logger->error(
-                'QUOTEACCESS >>>>>> Error looking up order by quote id: ' . $e->getMessage(),
-                ['quote_id' => $quoteId]
-            );
-        }
-
         return null;
     }
 

@@ -110,19 +110,49 @@ class CreateOrderFromQuoteTest extends TestCase
         $this->set('quoteAccess', $quoteAccess);
     }
 
-    public function testCreateOrderFromQuoteRefusesAfterForeignOrderIgnore(): void
+    public function testCreateOrderFromQuoteRefusesPaymentOlderThanForeignOrder(): void
     {
-        $this->set('ignoredForeignOrder', true);
+        $this->set('ignoredForeignOrder', $this->buildDatedOrder(7, 'W001402385', '2026-11-23 16:40:16'));
         $this->cartManagementMock->expects($this->never())->method('placeOrder');
 
-        $result = $this->invoke($this->buildInitialQuote(42), 'posted', 'pay-foreign');
+        $result = $this->invoke($this->buildInitialQuote(42), 'posted', 'pay-foreign', '2026-11-20T10:00:00.000Z');
 
         $this->assertNull($result);
-        $prop = new \ReflectionProperty(Paystand::class, 'lastRescueFailure');
-        $prop->setAccessible(true);
-        $failure = $prop->getValue($this->controller);
-        $this->assertTrue(!empty($failure['terminal']));
-        $this->assertSame('foreign order on shared quote_id', $failure['message']);
+        $this->assertSame(
+            'payment predates a foreign order on shared quote_id',
+            $this->read('lastRescueFailure')['message']
+        );
+    }
+
+    public function testCreateOrderFromQuoteRefusesUndatedPaymentAfterForeignOrder(): void
+    {
+        $this->set('ignoredForeignOrder', $this->buildDatedOrder(7, 'W001402385', '2026-11-23 16:40:16'));
+        $this->cartManagementMock->expects($this->never())->method('placeOrder');
+
+        $this->assertNull($this->invoke($this->buildInitialQuote(42), 'posted', 'pay-foreign'));
+    }
+
+    /**
+     * @dataProvider paymentPostdatesOrderProvider
+     */
+    public function testPaymentPostdatesOrder(string $paymentCreated, string $orderCreated, bool $expected): void
+    {
+        $json = json_decode(json_encode(['resource' => ['created' => $paymentCreated]]));
+        $order = $this->buildDatedOrder(7, 'W001402385', $orderCreated);
+        $method = new \ReflectionMethod(Paystand::class, 'paymentPostdatesOrder');
+        $method->setAccessible(true);
+
+        $this->assertSame($expected, $method->invoke($this->controller, $json, $order));
+    }
+
+    public static function paymentPostdatesOrderProvider(): array
+    {
+        return [
+            'payment after order'  => ['2026-12-07T18:00:00.000Z', '2026-11-23 16:40:16', true],
+            'payment before order' => ['2026-11-20T10:00:00.000Z', '2026-11-23 16:40:16', false],
+            'no payment date'      => ['', '2026-11-23 16:40:16', false],
+            'no order date'        => ['2026-12-07T18:00:00.000Z', '', false],
+        ];
     }
 
     public function testAcceptFoundOrderKeepsPriorOrderWhenPaymentAlreadySettled(): void
@@ -140,13 +170,13 @@ class CreateOrderFromQuoteTest extends TestCase
             ->with($quote, $order, 'webhook quote ID prior payment');
         $this->set('quoteAccess', $quoteAccess);
         $this->set('currentDeliveryPaymentId', 'pay-prior');
-        $this->set('ignoredForeignOrder', false);
+        $this->set('ignoredForeignOrder', null);
 
         $method = new \ReflectionMethod(Paystand::class, 'acceptFoundOrder');
         $method->setAccessible(true);
 
         $this->assertTrue($method->invoke($this->controller, $order, $quote, 'quote ID'));
-        $this->assertFalse($this->read('ignoredForeignOrder'));
+        $this->assertNull($this->read('ignoredForeignOrder'));
     }
 
     public function testAcceptFoundOrderIgnoresForeignOrderWithoutMatchingPayment(): void
@@ -164,13 +194,13 @@ class CreateOrderFromQuoteTest extends TestCase
             ->with($quote, $order, 'webhook quote ID');
         $this->set('quoteAccess', $quoteAccess);
         $this->set('currentDeliveryPaymentId', 'pay-other');
-        $this->set('ignoredForeignOrder', false);
+        $this->set('ignoredForeignOrder', null);
 
         $method = new \ReflectionMethod(Paystand::class, 'acceptFoundOrder');
         $method->setAccessible(true);
 
         $this->assertFalse($method->invoke($this->controller, $order, $quote, 'quote ID'));
-        $this->assertTrue($this->read('ignoredForeignOrder'));
+        $this->assertSame($order, $this->read('ignoredForeignOrder'));
     }
 
     /**
@@ -967,11 +997,14 @@ class CreateOrderFromQuoteTest extends TestCase
      * @param Quote|MockObject $quote
      * @return Order|null
      */
-    private function invoke($quote, string $status = 'posted', string $paymentId = 'pay-test-123')
+    private function invoke($quote, string $status = 'posted', string $paymentId = 'pay-test-123', string $created = '')
     {
         $resource = ['status' => $status];
         if ($paymentId !== '') {
             $resource['id'] = $paymentId;
+        }
+        if ($created !== '') {
+            $resource['created'] = $created;
         }
         $json = json_decode(json_encode(['resource' => $resource]));
         $method = new \ReflectionMethod(Paystand::class, 'createOrderFromQuote');
@@ -1412,6 +1445,13 @@ class CreateOrderFromQuoteTest extends TestCase
             ->getMock();
         $order->method('getId')->willReturn($id);
         $order->method('getIncrementId')->willReturn($incrementId);
+        return $order;
+    }
+
+    private function buildDatedOrder(int $id, string $incrementId, string $createdAt)
+    {
+        $order = $this->buildOrder($id, $incrementId);
+        $order->method('getCreatedAt')->willReturn($createdAt);
         return $order;
     }
 

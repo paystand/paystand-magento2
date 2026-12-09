@@ -130,13 +130,12 @@ class Paystand extends \Magento\Framework\App\Action\Action
     private $lastRescueFailure = null;
 
     /**
-     * findOrder saw an order on this quote_id that belongs to another customer, and
-     * the delivery's payment is not already on that order. Rescue must not place a
-     * second order or stamp the payment onto the reassigned cart (PHD-50255).
+     * Another customer's order that findOrder skipped on this quote_id. Rescue places
+     * only for a payment made after it; an older payment may belong to that order.
      *
-     * @var bool
+     * @var Order|null
      */
-    private $ignoredForeignOrder = false;
+    private $ignoredForeignOrder = null;
 
     /**
      * Paystand payment id for the current webhook delivery. Used to decide whether a
@@ -329,14 +328,14 @@ class Paystand extends \Magento\Framework\App\Action\Action
             return $result;
         }
 
-        $this->ignoredForeignOrder = false;
+        $this->ignoredForeignOrder = null;
         $this->currentDeliveryPaymentId = $this->deliveredPaymentId($json);
         $this->recordPaymentOnQuote($quote, $json);
 
         $order = $this->waitForOrder($quote);
 
         // No owned order after the retries: create from the paid quote. createOrderFromQuote
-        // refuses when a foreign order was ignored (shared quote_id / PHD-50255).
+        // refuses a payment older than a skipped foreign order on the same quote_id.
         if (!$this->orderExists($order)) {
             $order = $this->createOrderFromQuote($quote, $json);
         }
@@ -1141,18 +1140,31 @@ class Paystand extends \Magento\Framework\App\Action\Action
     {
         $this->lastRescueFailure = [
             'terminal' => true,
-            'message'  => 'foreign order on shared quote_id',
+            'message'  => 'payment predates a foreign order on shared quote_id',
         ];
         $this->_logger->warning(
             '>>>>> PAYSTAND-WEBHOOK: Refusing createOrderFromQuote for quote ' . $quoteId
-            . ': foreign order was ignored for this delivery'
+            . ': payment predates foreign order ' . $this->ignoredForeignOrder->getIncrementId()
         );
         return null;
     }
 
     /**
+     * True when the delivered payment was created after the order. A missing or
+     * unreadable date counts as not after, so rescue stays refused.
+     *
+     * @param \stdClass $json
+     */
+    private function paymentPostdatesOrder($json, Order $order): bool
+    {
+        $paymentCreated = strtotime((string)($json->resource->created ?? ''));
+        $orderCreated = strtotime((string)$order->getCreatedAt());
+        return $paymentCreated > 0 && $orderCreated > 0 && $paymentCreated > $orderCreated;
+    }
+
+    /**
      * Keep an order only when it belongs to this cart. A shared quote id can
-     * point at another customer's order (PHD-50255 / PROD-17225).
+     * point at another customer's order.
      *
      * @param \Magento\Sales\Model\Order|null $order
      * @param \Magento\Quote\Model\Quote $quote
@@ -1183,7 +1195,7 @@ class Paystand extends \Magento\Framework\App\Action\Action
             return true;
         }
 
-        $this->ignoredForeignOrder = true;
+        $this->ignoredForeignOrder = $order;
         $this->quoteAccess->reportForeignOrder($quote, $order, 'webhook ' . $via);
         return false;
     }
@@ -1204,7 +1216,7 @@ class Paystand extends \Magento\Framework\App\Action\Action
             return null;
         }
 
-        if ($this->ignoredForeignOrder) {
+        if ($this->ignoredForeignOrder && !$this->paymentPostdatesOrder($json, $this->ignoredForeignOrder)) {
             return $this->refuseForeignRescue($quoteId);
         }
 

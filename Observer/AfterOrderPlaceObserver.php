@@ -580,7 +580,8 @@ class AfterOrderPlaceObserver implements ObserverInterface
     }
 
     /**
-     * Another customer's order that already carries this Paystand payment, if any.
+     * Another customer's order on this quote_id that already carries this Paystand
+     * payment, if any. Rescue places from the paid quote, so the quote_id lookup is enough.
      *
      * @param array<string, mixed> $payment
      * @param \Magento\Quote\Model\Quote $quote
@@ -589,41 +590,15 @@ class AfterOrderPlaceObserver implements ObserverInterface
      */
     private function foreignOrderAlreadySettledWithPayment(array $payment, $quote, $order)
     {
-        $paymentId = (string)($payment['id'] ?? '');
-        $settled = $this->quoteAccess->findOrderByPaystandPaymentId($paymentId);
-        if (!$settled) {
-            $settled = $this->priorQuoteOrderCarryingPayment((int)$quote->getId(), $quote, $order, $paymentId);
-        }
-
-        if (!$settled || (int)$settled->getId() === (int)$order->getId()) {
-            return null;
-        }
-        if ($this->quoteAccess->orderBelongsToQuote($settled, $quote)) {
-            return null;
-        }
-        return $settled;
-    }
-
-    /**
-     * Shared quote_id fallback when last_trans_id is not yet indexed on the prior order.
-     *
-     * @param \Magento\Quote\Model\Quote $quote
-     * @param \Magento\Sales\Model\Order $order
-     * @return \Magento\Sales\Model\Order|null
-     */
-    private function priorQuoteOrderCarryingPayment(int $quoteId, $quote, $order, string $paymentId)
-    {
-        $prior = $this->quoteAccess->newestOrderForQuoteId($quoteId);
+        $prior = $this->quoteAccess->newestOrderForQuoteId((int)$quote->getId());
         if (!$prior || (int)$prior->getId() === (int)$order->getId()) {
             return null;
         }
         if ($this->quoteAccess->orderBelongsToQuote($prior, $quote)) {
             return null;
         }
-        if (!$this->quoteAccess->orderCarriesPaymentId($prior, $paymentId)) {
-            return null;
-        }
-        return $prior;
+        $paymentId = (string)($payment['id'] ?? '');
+        return $this->quoteAccess->orderCarriesPaymentId($prior, $paymentId) ? $prior : null;
     }
 
     /**

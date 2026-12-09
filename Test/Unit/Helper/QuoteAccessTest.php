@@ -253,6 +253,32 @@ class QuoteAccessTest extends TestCase
         $this->assertFalse($this->helper->orderBelongsToQuote($order, $quote));
     }
 
+    public function testOrderBelongsToQuoteMatchesGuestBillingEmail(): void
+    {
+        $order = $this->buildOrderMock(7, 'W001369548', null, 'Shopper@Example.com', '2026-12-08 12:00:00');
+        $quote = $this->buildOwnedQuoteMock(4189563, null, null, '2026-12-08 11:00:00', 'shopper@example.com');
+
+        $this->assertTrue($this->helper->orderBelongsToQuote($order, $quote));
+    }
+
+    public function testOrderBelongsToQuoteWhenNeitherSideHasIdentity(): void
+    {
+        $order = $this->buildOrderMock(7, 'W001369548', null, null, '2026-12-08 12:00:00');
+        $quote = $this->buildOwnedQuoteMock(4189563, null, null, '2026-12-08 11:00:00');
+
+        $this->assertTrue($this->helper->orderBelongsToQuote($order, $quote));
+    }
+
+    public function testFindOrderByQuoteIdKeepsTheOrderWhenTheQuoteCannotBeLoaded(): void
+    {
+        $orderMock = $this->buildOrderMock(42, 'W001369548', 90483, 'a@example.com', '2026-12-08 12:00:00');
+        $this->setupOrderCollection(4189563, 1, $orderMock);
+        $this->cartRepositoryMock->method('get')
+            ->willThrowException(new NoSuchEntityException(__('No such entity')));
+
+        $this->assertSame($orderMock, $this->helper->findOrderByQuoteId(4189563));
+    }
+
     public function testOrderCarriesPaymentIdMatchesLastTransId(): void
     {
         $payment = $this->getMockBuilder(\Magento\Sales\Model\Order\Payment::class)

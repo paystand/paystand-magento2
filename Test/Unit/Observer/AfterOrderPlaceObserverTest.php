@@ -80,7 +80,6 @@ class AfterOrderPlaceObserverTest extends TestCase
         $this->quoteAccessMock = $this->getMockBuilder(QuoteAccess::class)
             ->disableOriginalConstructor()
             ->getMock();
-        $this->quoteAccessMock->method('findOrderByPaystandPaymentId')->willReturn(null);
         $this->quoteAccessMock->method('newestOrderForQuoteId')->willReturn(null);
 
         $this->observer = $this->buildObserver($this->quoteAccessMock);
@@ -172,8 +171,9 @@ class AfterOrderPlaceObserverTest extends TestCase
         $this->quoteAccessMock = $this->getMockBuilder(QuoteAccess::class)
             ->disableOriginalConstructor()
             ->getMock();
-        $this->quoteAccessMock->method('findOrderByPaystandPaymentId')->with('pay-1')->willReturn($foreign);
+        $this->quoteAccessMock->method('newestOrderForQuoteId')->willReturn($foreign);
         $this->quoteAccessMock->method('orderBelongsToQuote')->with($foreign, $this->anything())->willReturn(false);
+        $this->quoteAccessMock->method('orderCarriesPaymentId')->with($foreign, 'pay-1')->willReturn(true);
         $this->quoteAccessMock->expects($this->once())
             ->method('reportForeignOrder')
             ->with($this->anything(), $foreign, 'order place confirm');
