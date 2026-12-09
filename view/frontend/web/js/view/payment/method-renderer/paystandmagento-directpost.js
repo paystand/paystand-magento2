@@ -361,7 +361,24 @@ define(
             }
         }
 
+        // The SDK merge keeps an old value when the new one is empty, so a proof left
+        // from an earlier open must be deleted. The new config keeps its own proof.
+        function clearStaleAuthorizeProof(currentConfig) {
+            if (!window.psCheckout) {
+                return;
+            }
+            [window.psCheckout.savedConfig, window.psCheckout.config, window.psCheckout._nextMerge]
+                .forEach(function (heldConfig) {
+                    if (heldConfig && heldConfig !== currentConfig && heldConfig.paymentMeta) {
+                        delete heldConfig.paymentMeta.checkoutProof;
+                        delete heldConfig.paymentMeta.checkoutClientId;
+                    }
+                });
+        }
+
         function initCheckout(config) {
+            clearStaleAuthorizeProof(config);
+
             // If checkout is ready but container doesn't exist, create it
             if (!window.psCheckout.container) {
                 window.psCheckout = window.psCheckout.initScript(config);
@@ -378,7 +395,9 @@ define(
                 }
                 if (container && psReady) {
                     clearInterval(intervalId);
-                    window.psCheckout.savedConfig = Object.assign({}, config, window.psCheckout.savedConfig);
+                    clearStaleAuthorizeProof(config);
+                    // Object.assign kept the old savedConfig values over the new config.
+                    window.psCheckout.savedConfig = config;
                     window.psCheckout = window.psCheckout.runCheckout(config);
                     return;
                 }
