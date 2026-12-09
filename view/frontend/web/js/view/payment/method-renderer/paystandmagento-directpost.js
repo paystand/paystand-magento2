@@ -376,7 +376,11 @@ define(
                 });
         }
 
+        // Only the newest open may reach runCheckout, or an earlier config runs without its proof.
+        let checkoutPollId = null;
+
         function initCheckout(config) {
+            clearInterval(checkoutPollId);
             clearStaleAuthorizeProof(config);
 
             // If checkout is ready but container doesn't exist, create it
@@ -386,7 +390,7 @@ define(
                 window.psCheckout.savedConfig = config
                 window.psCheckout.reboot(config);
             }
-            var intervalId = setInterval(function () {
+            checkoutPollId = setInterval(function () {
                 var container = document.getElementById("ps_checkout");
                 var psReady = (typeof window.psCheckout !== 'undefined' && window.psCheckout.script);
                 if (window.psCheckout && !window.psCheckout.script && container) {
@@ -394,8 +398,7 @@ define(
                     window.psCheckout.config = config
                 }
                 if (container && psReady) {
-                    clearInterval(intervalId);
-                    clearStaleAuthorizeProof(config);
+                    clearInterval(checkoutPollId);
                     // Object.assign kept the old savedConfig values over the new config.
                     window.psCheckout.savedConfig = config;
                     window.psCheckout = window.psCheckout.runCheckout(config);

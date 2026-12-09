@@ -378,7 +378,6 @@
         });
     }
     
-    /** Initialize Paystand checkout */
     // The SDK merge keeps an old value when the new one is empty, so a proof left
     // from an earlier open must be deleted. The new config keeps its own proof.
     function clearStaleAuthorizeProof(currentConfig) {
@@ -394,7 +393,12 @@
             });
     }
 
+    // Only the newest open may reach runCheckout, or an earlier config runs without its proof.
+    let checkoutPollId = null;
+
+    /** Initialize Paystand checkout */
     function initCheckout(config) {
+        clearInterval(checkoutPollId);
         clearStaleAuthorizeProof(config);
 
         if (!window.psCheckout.container) {
@@ -404,7 +408,7 @@
             window.psCheckout.reboot(config);
         }
         
-        var intervalId = setInterval(function () {
+        checkoutPollId = setInterval(function () {
             var container = document.getElementById("ps_checkout");
             var psReady = (typeof window.psCheckout !== 'undefined' && window.psCheckout.script);
             
@@ -414,8 +418,7 @@
             }
             
             if (container && psReady) {
-                clearInterval(intervalId);
-                clearStaleAuthorizeProof(config);
+                clearInterval(checkoutPollId);
                 // Object.assign kept the old savedConfig values over the new config.
                 window.psCheckout.savedConfig = config;
                 window.psCheckout = window.psCheckout.runCheckout(config);
