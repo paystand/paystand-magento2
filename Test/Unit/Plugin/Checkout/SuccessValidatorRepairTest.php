@@ -242,10 +242,12 @@ class SuccessValidatorRepairTest extends TestCase
         $this->checkoutSessionMock->method('getLastQuoteId')->willReturn('116');
         $this->checkoutSessionMock->method('getLastOrderId')->willReturn('99');
         $this->checkoutSessionMock->method('getLastRealOrderId')->willReturn('000000099');
-        $this->quoteAccessMock->method('findOrderByQuoteId')->willReturnMap([
-            [117, null],
-            [116, $this->buildOrderMock(99, '000000099', 'pending', $this->agedBySeconds(40))],
-        ]);
+        $orderForLastQuote = $this->buildOrderMock(99, '000000099', 'pending', $this->agedBySeconds(40));
+        $this->quoteAccessMock->method('findOrderByQuoteId')->willReturnCallback(
+            function ($quoteId) use ($orderForLastQuote) {
+                return ((int)$quoteId === 116) ? $orderForLastQuote : null;
+            }
+        );
 
         $this->assertFalse($this->build()->afterIsValid($this->subjectMock, false));
         $this->assertSame([], $this->restored);

@@ -46,6 +46,7 @@ class CloudLoggerTest extends TestCase
         $this->assertSame('payment_amount_hold_failed', CloudLogger::EVENT_PAYMENT_AMOUNT_HOLD_FAILED);
         $this->assertSame('webhook_order_not_open', CloudLogger::EVENT_WEBHOOK_ORDER_NOT_OPEN);
         $this->assertSame('quote_address_restore_failed', CloudLogger::EVENT_QUOTE_ADDRESS_RESTORE_FAILED);
+        $this->assertSame('recharge_guard_mismatch', CloudLogger::EVENT_RECHARGE_GUARD_MISMATCH);
     }
 
     public function testEventTypeConstantsAreUnique(): void
@@ -69,6 +70,7 @@ class CloudLoggerTest extends TestCase
             CloudLogger::EVENT_PAYMENT_AMOUNT_HOLD_FAILED,
             CloudLogger::EVENT_WEBHOOK_ORDER_NOT_OPEN,
             CloudLogger::EVENT_QUOTE_ADDRESS_RESTORE_FAILED,
+            CloudLogger::EVENT_RECHARGE_GUARD_MISMATCH,
         ];
         $this->assertCount(count($events), array_unique($events), 'Event type constants must be unique');
     }

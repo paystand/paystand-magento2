@@ -157,6 +157,41 @@ class QuotePaymentStatusTest extends TestCase
         $this->assertSame('W001369548', $this->captured['incrementId']);
     }
 
+    /**
+     * Ownership lives in QuoteAccess. A foreign order is already filtered out here.
+     */
+    public function testNotPaidWhenQuoteAccessIgnoresAForeignOrder(): void
+    {
+        $this->requestMock->method('getParam')->with('quote')->willReturn('4189563');
+        $quoteMock = $this->buildQuoteMock(4189563, null);
+        $this->quoteAccessMock->method('getAuthorizedQuote')->willReturn($quoteMock);
+        $this->quoteAccessMock->expects($this->once())
+            ->method('findOrderByQuoteId')
+            ->with(4189563, $quoteMock)
+            ->willReturn(null);
+
+        $this->controller->execute();
+
+        $this->assertFalse($this->captured['alreadyPaid']);
+        $this->assertFalse($this->captured['orderExists']);
+        $this->assertNull($this->captured['incrementId']);
+    }
+
+    public function testPaymentIdStillBlocksWhenQuoteAccessIgnoresAForeignOrder(): void
+    {
+        $this->requestMock->method('getParam')->with('quote')->willReturn('4189563');
+        $quoteMock = $this->buildQuoteMock(4189563, 'lrawr60sjqaklyui6a84tcvh');
+        $this->quoteAccessMock->method('getAuthorizedQuote')->willReturn($quoteMock);
+        $this->quoteAccessMock->method('findOrderByQuoteId')->with(4189563, $quoteMock)->willReturn(null);
+
+        $this->controller->execute();
+
+        $this->assertTrue($this->captured['alreadyPaid']);
+        $this->assertSame('lrawr60sjqaklyui6a84tcvh', $this->captured['paymentId']);
+        $this->assertFalse($this->captured['orderExists']);
+        $this->assertNull($this->captured['incrementId']);
+    }
+
     public function testNotPaidWhenNoPaymentAndNoOrder(): void
     {
         $this->requestMock->method('getParam')->with('quote')->willReturn('4189563');
