@@ -31,7 +31,7 @@ use PayStand\PayStandMagento\Helper\QuoteAccess;
  * Response shape:
  *   {
  *     "success": true,
- *     "alreadyPaid": bool,          // a posted payment OR an order exists
+ *     "alreadyPaid": bool,          // a posted payment OR this customer's order exists
  *     "paymentId": string|null,     // recorded Paystand payment id, if any
  *     "orderExists": bool,
  *     "incrementId": string|null
@@ -120,7 +120,8 @@ class QuotePaymentStatus extends Action
 
         $paymentId = $quote->getData('paystand_payment_id');
 
-        $order = $this->quoteAccess->findOrderByQuoteId((int)$quote->getId());
+        // Ownership lives in QuoteAccess so OrderStatus and the webhook share it.
+        $order = $this->quoteAccess->findOrderByQuoteId((int)$quote->getId(), $quote);
         $orderExists = (bool)($order && $order->getId());
         $incrementId = $orderExists ? (string)$order->getIncrementId() : null;
 

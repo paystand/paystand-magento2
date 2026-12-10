@@ -12,7 +12,7 @@ use Magento\Store\Model\ScopeInterface;
 class CloudLogger
 {
     const INGEST_URL     = 'https://magento-plugin-logs.paystand-core-services.workers.dev/ingest';
-    const PLUGIN_VERSION = '3.7.7';
+    const PLUGIN_VERSION = '3.7.8';
 
     // Config paths
     const CONFIG_PUBLISHABLE_KEY = 'payment/paystandmagento/publishable_key';
@@ -84,6 +84,11 @@ class CloudLogger
     // getquotedata restored a saved customer address but could not save it. The
     // window charges tax for the restored address; placeOrder may not.
     const EVENT_QUOTE_ADDRESS_RESTORE_FAILED = 'quote_address_restore_failed';
+
+    // An order on this quote id belongs to a different customer (or is older than
+    // the cart). The re-charge guard and webhook ignore it. error_message holds
+    // increment_id=… only — never the other customer's email.
+    const EVENT_RECHARGE_GUARD_MISMATCH = 'recharge_guard_mismatch';
 
     /**
      * Resolve the merchant's customer ID from store config.

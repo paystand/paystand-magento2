@@ -13,8 +13,10 @@ use Magento\Sales\Model\Order;
 use PayStand\PayStandMagento\Exception\CapturedCartChangedException;
 use PayStand\PayStandMagento\Helper\CaptureSnapshot;
 use PayStand\PayStandMagento\Helper\CloudLogger;
+use PayStand\PayStandMagento\Helper\QuoteAccess;
 use PayStand\PayStandMagento\Model\Config\Source\PaymentStatus;
 use PayStand\PayStandMagento\Model\PaymentAmountGate;
+use PayStand\PayStandMagento\Model\PaystandPaymentReader;
 
 /**
  * Webhook Receiver Controller for Paystand
@@ -26,12 +28,7 @@ class Paystand extends \Magento\Framework\App\Action\Action
     const PUBLISHABLE_KEY = 'payment/paystandmagento/publishable_key';
     const CHECKOUT_PRESET_KEY = 'payment/paystandmagento/checkout_preset_key';
     const CUSTOMER_ID = 'payment/paystandmagento/customer_id';
-    const CLIENT_ID = 'payment/paystandmagento/client_id';
-    const CLIENT_SECRET = 'payment/paystandmagento/client_secret';
     const UPDATE_ORDER_ON = 'payment/paystandmagento/update_order_on';
-    const USE_SANDBOX = 'payment/paystandmagento/use_sandbox';
-    const SANDBOX_BASE_URL = 'https://api.paystand.co/v3';
-    const BASE_URL = 'https://api.paystand.com/v3';
     const STORE_SCOPE = \Magento\Store\Model\ScopeInterface::SCOPE_STORE;
 
     /**
@@ -40,11 +37,23 @@ class Paystand extends \Magento\Framework\App\Action\Action
      */
     const RESCUE_ABANDON_AFTER_HOURS = 24;
 
+    /** Time between order lookups while the webhook waits for checkout. */
+    const ORDER_POLL_SECONDS = 1;
+
     /**
-     * Longest wait for Paystand's current payment status. The read runs while
-     * the place-order lock is held.
+     * An order without an invoice is updated only after this wait. Checkout saves the new
+     * order again after the place-order observer, and that save would undo an earlier update.
      */
-    const PAYMENT_STATUS_TIMEOUT_SECONDS = 5;
+    const FIRST_UPDATE_SECONDS = 10;
+
+    /** An order that appears late also gets this long for checkout's last save. */
+    const ORDER_SETTLE_SECONDS = 3;
+
+    /**
+     * Longest wait for checkout to place the order. After it, the webhook places the order
+     * itself, so a shorter wait can race a slow browser into a second order.
+     */
+    const ORDER_WAIT_SECONDS = 19;
 
     /** invoiceWhenAmountMatches() results, next to PaymentAmountGate's hold outcomes. */
     private const INVOICED = 'invoiced';
@@ -105,6 +114,12 @@ class Paystand extends \Magento\Framework\App\Action\Action
     /** @var PaymentAmountGate */
     private $amountGate;
 
+    /** @var PaystandPaymentReader */
+    private $paymentReader;
+
+    /** @var QuoteAccess */
+    private $quoteAccess;
+
     /**
      * Why the last createOrderFromQuote() failed. 'terminal' means Magento rejected
      * the cart itself, so retrying the same cart fails the same way. 'paymentFailed'
@@ -113,6 +128,22 @@ class Paystand extends \Magento\Framework\App\Action\Action
      * @var array{terminal: bool, refused?: bool, paymentFailed?: bool, message: string}|null
      */
     private $lastRescueFailure = null;
+
+    /**
+     * Another customer's order that findOrder skipped on this quote_id. Rescue places
+     * only for a payment made after it; an older payment may belong to that order.
+     *
+     * @var Order|null
+     */
+    private $ignoredForeignOrder = null;
+
+    /**
+     * Paystand payment id for the current webhook delivery. Used to decide whether a
+     * foreign order on a shared quote_id is still the right order to update.
+     *
+     * @var string
+     */
+    private $currentDeliveryPaymentId = '';
 
     /**
      * Why the last status read returned null. Included in rescue_status_unverified.
@@ -152,7 +183,9 @@ class Paystand extends \Magento\Framework\App\Action\Action
         LockManagerInterface $lockManager,
         \PayStand\PayStandMagento\Helper\QuoteShipping $quoteShipping,
         \PayStand\PayStandMagento\Helper\CaptureSnapshot $captureSnapshot,
-        PaymentAmountGate $amountGate
+        PaymentAmountGate $amountGate,
+        PaystandPaymentReader $paymentReader,
+        QuoteAccess $quoteAccess
     ) {
         $this->_logger = $logger;
         $this->_request = $request;
@@ -172,6 +205,8 @@ class Paystand extends \Magento\Framework\App\Action\Action
         $this->quoteShipping = $quoteShipping;
         $this->captureSnapshot = $captureSnapshot;
         $this->amountGate = $amountGate;
+        $this->paymentReader = $paymentReader;
+        $this->quoteAccess = $quoteAccess;
         $this->updateOrderOn = $this->scopeConfig->getValue(self::UPDATE_ORDER_ON, self::STORE_SCOPE);
         parent::__construct($context);
     }
@@ -293,53 +328,15 @@ class Paystand extends \Magento\Framework\App\Action\Action
             return $result;
         }
 
-        // Retry configuration - Initial delay for production stability
-        $maxRetries = 3;  // Fixed number of retries
-        $retryDelay = 3;  // Fixed delay in seconds between retries
-        $initialDelay = 10;  // Initial delay to ensure observer completes (production-safe value)
-        $webhookStartTime = microtime(true);
-        $this->_logger->debug(">>>>> PAYSTAND-WEBHOOK-START: Webhook execution started at " . date('Y-m-d H:i:s.u'));
-        $this->_logger->debug(">>>>> PAYSTAND-WEBHOOK-RACE-CONDITION-FIX: Using initial delay of {$initialDelay} seconds to allow observer to complete");
+        $this->ignoredForeignOrder = null;
+        $this->currentDeliveryPaymentId = $this->deliveredPaymentId($json);
+        $this->recordPaymentOnQuote($quote, $json);
 
-        // Initial wait to give Magento observer time to set order to Pending state
-        $this->_logger->debug(">>>>> PAYSTAND-WEBHOOK: Initial wait for {$initialDelay} seconds before checking for order...");
-        sleep($initialDelay);
-        $afterInitialDelay = microtime(true);
-        $this->_logger->debug(
-            ">>>>> PAYSTAND-WEBHOOK: Initial delay completed. " .
-            "Time elapsed: " . round(($afterInitialDelay - $webhookStartTime) * 1000, 2) . "ms"
-        );
+        $order = $this->waitForOrder($quote);
 
-        // Try to find the order using multiple methods
-        $order = $this->findOrder($quote);
-
-        $retryCount = 0;
-
-        while ((!$order || !$order->getId()) && $retryCount < $maxRetries) {
-            $this->_logger->debug(
-                ">>>>> PAYSTAND-WEBHOOK: Order not found on attempt " . ($retryCount + 1) . 
-                ", waiting " . $retryDelay . " seconds before retry..."
-            );
-
-            // Sleep for the specified delay
-            sleep($retryDelay);
-
-            // Try to get the order again using multiple methods
-            $order = $this->findOrder($quote);
-
-            $retryCount++;
-        }
-
-        // If we found the order after retries, log it
-        if ($retryCount > 0 && $order && $order->getId()) {
-            $this->_logger->debug(
-                ">>>>> PAYSTAND-WEBHOOK: Order found after " . $retryCount . " retry attempts: " . $order->getIncrementId()
-            );
-        }
-
-        // No order after the retries, but the payment is captured. Create the order
-        // server-side from the paid quote.
-        if (!$order || !$order->getId()) {
+        // No owned order after the retries: create from the paid quote. createOrderFromQuote
+        // refuses a payment older than a skipped foreign order on the same quote_id.
+        if (!$this->orderExists($order)) {
             $order = $this->createOrderFromQuote($quote, $json);
         }
 
@@ -347,7 +344,7 @@ class Paystand extends \Magento\Framework\App\Action\Action
         if (!$order || !$order->getId()) {
             // The payment failed, so another delivery cannot place an order.
             // Answer 200 when the sender is still waiting. This rescue runs
-            // after the 19 second wait above. A sender that already timed out
+            // after the wait above. A sender that already timed out
             // does not see this answer, and its own retry cap still applies.
             if (!empty($this->lastRescueFailure['paymentFailed'])) {
                 $result->setHttpResponseCode(\Magento\Framework\Webapi\Response::HTTP_OK);
@@ -592,6 +589,130 @@ class Paystand extends \Magento\Framework\App\Action\Action
         }
     }
 
+    /**
+     * Records a captured payment's id on the cart as soon as the event is verified. Checkout
+     * does not open the payment widget for a cart with a payment id, so the shopper cannot
+     * pay twice. An id that is already there is kept.
+     *
+     * @param \Magento\Quote\Model\Quote $quote
+     * @param \stdClass $json
+     */
+    private function recordPaymentOnQuote($quote, $json): void
+    {
+        $paymentId = $this->deliveredPaymentId($json);
+        $isCaptured = in_array($this->deliveredStatus($json), PaymentStatus::CAPTURED_STATUSES, true);
+        if ($paymentId === '' || !$isCaptured) {
+            return;
+        }
+
+        // Shared quote_id: do not stamp the prior customer's payment onto the new cart.
+        $prior = $this->quoteAccess->newestOrderForQuoteId((int)$quote->getId());
+        if ($prior
+            && !$this->quoteAccess->orderBelongsToQuote($prior, $quote)
+            && $this->quoteAccess->orderCarriesPaymentId($prior, $paymentId)
+        ) {
+            $this->_logger->warning(
+                '>>>>> PAYSTAND-WEBHOOK: Skipping payment stamp on quote ' . $quote->getId()
+                . ': payment ' . $paymentId . ' already belongs to order ' . $prior->getIncrementId()
+            );
+            return;
+        }
+
+        try {
+            $resource = $quote->getResource();
+            $recorded = $resource->getConnection()->update(
+                $resource->getMainTable(),
+                ['paystand_payment_id' => $paymentId],
+                [
+                    'entity_id = ?' => (int)$quote->getId(),
+                    "paystand_payment_id IS NULL OR paystand_payment_id = ''",
+                ]
+            );
+        } catch (\Throwable $e) {
+            $this->_logger->error(
+                '>>>>> PAYSTAND-WEBHOOK: Could not record payment ' . $paymentId . ' on quote '
+                . $quote->getId() . ': ' . $e->getMessage()
+            );
+            return;
+        }
+
+        if ($recorded > 0) {
+            $quote->setData('paystand_payment_id', $paymentId);
+            $this->_logger->debug(
+                '>>>>> PAYSTAND-WEBHOOK: Recorded payment ' . $paymentId . ' on quote ' . $quote->getId()
+            );
+        }
+    }
+
+    /** @param \stdClass $json */
+    private function deliveredPaymentId($json): string
+    {
+        return (string)($json->resource->id ?? '');
+    }
+
+    /** @param \stdClass $json */
+    private function deliveredStatus($json): string
+    {
+        return strtolower(trim((string)($json->resource->status ?? '')));
+    }
+
+    /**
+     * Waits for checkout to place the order. An order that checkout already invoiced
+     * needs no update, so it is returned at once.
+     *
+     * @param \Magento\Quote\Model\Quote $quote
+     * @return \Magento\Sales\Model\Order|null
+     */
+    private function waitForOrder($quote)
+    {
+        $waited = 0;
+        $order = $this->findOrder($quote);
+        $seenAt = $this->orderExists($order) ? 0 : null;
+        while ($waited < $this->orderWaitLimit($order, $seenAt)) {
+            $this->pause(self::ORDER_POLL_SECONDS);
+            $waited += self::ORDER_POLL_SECONDS;
+            $order = $this->findOrder($quote);
+            if ($seenAt === null && $this->orderExists($order)) {
+                $seenAt = $waited;
+            }
+        }
+
+        $this->_logger->debug(
+            '>>>>> PAYSTAND-WEBHOOK: Order ' . ($this->orderExists($order) ? 'found' : 'not found')
+            . ' after waiting ' . $waited . 's for quote ' . $quote->getId()
+        );
+        return $order;
+    }
+
+    /**
+     * @param \Magento\Sales\Model\Order|null $order
+     * @param int|null $seenAt Seconds into the wait when the order first appeared.
+     */
+    private function orderWaitLimit($order, ?int $seenAt): int
+    {
+        if (!$this->orderExists($order)) {
+            return self::ORDER_WAIT_SECONDS;
+        }
+        if ($this->hasInvoice($order)) {
+            return 0;
+        }
+        return max(self::FIRST_UPDATE_SECONDS, $seenAt + self::ORDER_SETTLE_SECONDS);
+    }
+
+    /** @param \Magento\Sales\Model\Order|null $order */
+    private function orderExists($order): bool
+    {
+        return $order && $order->getId();
+    }
+
+    /**
+     * Protected so unit tests can skip the wait.
+     */
+    protected function pause(int $seconds): void
+    {
+        sleep($seconds);
+    }
+
     private function buildCurl($curl, $verb, $body = "", $extheaders = null)
     {
         // Initialize default headers
@@ -608,8 +729,6 @@ class Paystand extends \Magento\Framework\App\Action\Action
         // Initialize default options and set the body for this request
         $curlOptions = [
             CURLOPT_USERAGENT => "Mozilla/5.0 (X11; Ubuntu; Linux x86_64; rv:32.0) Gecko/20100101 Firefox/32.0",
-            CURLOPT_SSL_VERIFYPEER => false,
-            CURLOPT_SSL_VERIFYHOST => false,
             CURLOPT_RETURNTRANSFER => true,
             CURLOPT_CUSTOMREQUEST => $verb,
             CURLOPT_FOLLOWLOCATION => true,
@@ -652,24 +771,8 @@ class Paystand extends \Magento\Framework\App\Action\Action
      */
     protected function getPaystandAccessToken()
     {
-        $oauthUrl = $this->getBaseUrl() . '/oauth/token';
-        $oauth_credentials = [
-            'grant_type' => "client_credentials",
-            'scope' => "auth",
-            'client_id' => $this->scopeConfig->getValue(self::CLIENT_ID, self::STORE_SCOPE),
-            'client_secret' => $this->scopeConfig->getValue(self::CLIENT_SECRET, self::STORE_SCOPE)
-        ];
-        $authCurl = $this->_objectManager->create(\Magento\Framework\HTTP\Client\Curl::class);
-        $authCurl = $this->buildCurl($authCurl, "POST", json_encode($oauth_credentials));
-        $this->_logger->debug(
-            '>>>>> PAYSTAND-FETCH-ACCESS-TOKEN-START'
-        );
-        $authResponse = $this->runCurl($authCurl, $oauthUrl);
-        if ($authResponse == null) {
-            return null;
-        }
-        $this->_logger->debug('>>>>> PAYSTAND-FETCH-ACCESS-TOKEN-SUCCESS');
-        return $authResponse->access_token;
+        $this->_logger->debug('>>>>> PAYSTAND-FETCH-ACCESS-TOKEN-START');
+        return $this->paymentReader->accessToken();
     }
 
     /**
@@ -682,7 +785,7 @@ class Paystand extends \Magento\Framework\App\Action\Action
                 "Authorization" => "Bearer " . $access_token,
                 "x-customer-id" => $this->scopeConfig->getValue(self::CUSTOMER_ID, self::STORE_SCOPE)
             ];
-        $url = $this->getBaseUrl() . "/events/" . $event->id . "/verify";
+        $url = $this->paymentReader->baseUrl() . "/events/" . $event->id . "/verify";
 
         // Clean up json before sending for verification
         $attributeWhitelist = [
@@ -715,44 +818,12 @@ class Paystand extends \Magento\Framework\App\Action\Action
     protected function fetchPaystandPaymentStatus(string $paymentId): ?string
     {
         $this->lastStatusReadReason = null;
-        if (!$this->paystandAccessToken || $paymentId === '') {
-            $this->logStatusReadFailure($paymentId, $this->paystandAccessToken ? 'no_payment_id' : 'no_token');
+        $read = $this->paymentReader->read($paymentId, (string)$this->paystandAccessToken);
+        if (!$read->isFound()) {
+            $this->logStatusReadFailure($paymentId, $read->failure());
             return null;
         }
-
-        try {
-            $curl = $this->_objectManager->create(\Magento\Framework\HTTP\Client\Curl::class);
-            $curl->setHeaders([
-                'Accept'        => 'application/json',
-                'Authorization' => 'Bearer ' . $this->paystandAccessToken,
-                'x-customer-id' => (string)$this->scopeConfig->getValue(self::CUSTOMER_ID, self::STORE_SCOPE),
-            ]);
-            $curl->setTimeout(self::PAYMENT_STATUS_TIMEOUT_SECONDS);
-            $curl->get($this->getBaseUrl() . '/payments/' . rawurlencode($paymentId));
-        } catch (\Throwable $e) {
-            $this->logStatusReadFailure($paymentId, 'curl:' . $e->getMessage());
-            return null;
-        }
-
-        if ((int)$curl->getStatus() !== 200) {
-            $this->logStatusReadFailure($paymentId, 'http_' . (int)$curl->getStatus());
-            return null;
-        }
-        $payment = json_decode((string)$curl->getBody());
-        if (!is_object($payment) || !isset($payment->status) || !is_string($payment->status)) {
-            $this->logStatusReadFailure($paymentId, 'bad_body');
-            return null;
-        }
-        if (isset($payment->id) && (string)$payment->id !== $paymentId) {
-            $this->logStatusReadFailure($paymentId, 'id_mismatch');
-            return null;
-        }
-        $status = strtolower(trim($payment->status));
-        if ($status === '') {
-            $this->logStatusReadFailure($paymentId, 'bad_body');
-            return null;
-        }
-        return $status;
+        return $read->status();
     }
 
     /**
@@ -766,16 +837,6 @@ class Paystand extends \Magento\Framework\App\Action\Action
         $this->_logger->warning(
             '>>>>> PAYSTAND-WEBHOOK: Could not read payment ' . $paymentId . ' status: ' . $reason
         );
-    }
-
-    private function getBaseUrl()
-    {
-        if ($this->scopeConfig->getValue(self::USE_SANDBOX, self::STORE_SCOPE)) {
-            $base_url = self::SANDBOX_BASE_URL;
-        } else {
-            $base_url = self::BASE_URL;
-        }
-        return $base_url;
     }
 
     private function createTransaction($order = null, $paymentData = [])
@@ -992,15 +1053,12 @@ class Paystand extends \Magento\Framework\App\Action\Action
         $reservedOrderId = $quote->getReservedOrderId();
         $this->_logger->debug(">>>>> PAYSTAND-WEBHOOK: Finding order for Quote ID: {$quoteId}, Reserved Order ID: {$reservedOrderId}");
 
-        $order = null;
-
         // Method 1: Try to load by increment ID
         try {
             $order = $this->_objectManager->create(\Magento\Sales\Model\Order::class)
                 ->loadByIncrementId($reservedOrderId);
 
-            if ($order && $order->getId()) {
-                $this->_logger->debug(">>>>> PAYSTAND-WEBHOOK: Found order by increment ID: " . $order->getIncrementId());
+            if ($this->acceptFoundOrder($order, $quote, 'increment ID')) {
                 return $order;
             }
         } catch (\Exception $e) {
@@ -1013,8 +1071,12 @@ class Paystand extends \Magento\Framework\App\Action\Action
                 $order = $this->_objectManager->create(\Magento\Sales\Model\Order::class)
                     ->load($reservedOrderId);
 
-                if ($order && $order->getId()) {
-                    $this->_logger->debug(">>>>> PAYSTAND-WEBHOOK: Found order by entity ID: " . $order->getIncrementId());
+                // A numeric reserved id can match an unrelated entity_id. Require the
+                // same quote id as well as ownership.
+                if ($order && $order->getId()
+                    && (int)$order->getQuoteId() === (int)$quoteId
+                    && $this->acceptFoundOrder($order, $quote, 'entity ID')
+                ) {
                     return $order;
                 }
             } catch (\Exception $e) {
@@ -1031,8 +1093,9 @@ class Paystand extends \Magento\Framework\App\Action\Action
 
             if ($orderCollection->getSize() > 0) {
                 $order = $orderCollection->getFirstItem();
-                $this->_logger->debug(">>>>> PAYSTAND-WEBHOOK: Found order by quote ID: " . $order->getIncrementId());
-                return $order;
+                if ($this->acceptFoundOrder($order, $quote, 'quote ID')) {
+                    return $order;
+                }
             }
         } catch (\Exception $e) {
             $this->_logger->debug(">>>>> PAYSTAND-WEBHOOK: Error finding order by quote ID: " . $e->getMessage());
@@ -1056,8 +1119,7 @@ class Paystand extends \Magento\Framework\App\Action\Action
                 $order = $this->_objectManager->create(\Magento\Sales\Model\Order::class)
                     ->load($orderData['entity_id']);
 
-                if ($order && $order->getId()) {
-                    $this->_logger->debug(">>>>> PAYSTAND-WEBHOOK: Found order by direct database query: " . $order->getIncrementId());
+                if ($this->acceptFoundOrder($order, $quote, 'direct database query')) {
                     return $order;
                 }
             }
@@ -1067,6 +1129,75 @@ class Paystand extends \Magento\Framework\App\Action\Action
 
         $this->_logger->debug(">>>>> PAYSTAND-WEBHOOK: Could not find any order for Quote ID: {$quoteId}");
         return null;
+    }
+
+    /**
+     * Record why rescue must not place on a shared quote_id and return null.
+     *
+     * @return null
+     */
+    private function refuseForeignRescue(int $quoteId)
+    {
+        $this->lastRescueFailure = [
+            'terminal' => true,
+            'message'  => 'payment predates a foreign order on shared quote_id',
+        ];
+        $this->_logger->warning(
+            '>>>>> PAYSTAND-WEBHOOK: Refusing createOrderFromQuote for quote ' . $quoteId
+            . ': payment predates foreign order ' . $this->ignoredForeignOrder->getIncrementId()
+        );
+        return null;
+    }
+
+    /**
+     * True when the delivered payment was created after the order. A missing or
+     * unreadable date counts as not after, so rescue stays refused.
+     *
+     * @param \stdClass $json
+     */
+    private function paymentPostdatesOrder($json, Order $order): bool
+    {
+        $paymentCreated = strtotime((string)($json->resource->created ?? ''));
+        $orderCreated = strtotime((string)$order->getCreatedAt());
+        return $paymentCreated > 0 && $orderCreated > 0 && $paymentCreated > $orderCreated;
+    }
+
+    /**
+     * Keep an order only when it belongs to this cart. A shared quote id can
+     * point at another customer's order.
+     *
+     * @param \Magento\Sales\Model\Order|null $order
+     * @param \Magento\Quote\Model\Quote $quote
+     * @param string $via Lookup method name for the debug log
+     * @return bool
+     */
+    private function acceptFoundOrder($order, $quote, string $via): bool
+    {
+        if (!$order || !$order->getId()) {
+            return false;
+        }
+
+        if ($this->quoteAccess->orderBelongsToQuote($order, $quote)) {
+            $this->_logger->debug(
+                '>>>>> PAYSTAND-WEBHOOK: Found order by ' . $via . ': ' . $order->getIncrementId()
+            );
+            return true;
+        }
+
+        // Shared quote_id: Magento reused the cart. A retry for the prior payment must
+        // still update that prior order — never look like "no order" and rescue-place.
+        if ($this->quoteAccess->orderCarriesPaymentId($order, $this->currentDeliveryPaymentId)) {
+            $this->quoteAccess->reportForeignOrder($quote, $order, 'webhook ' . $via . ' prior payment');
+            $this->_logger->warning(
+                '>>>>> PAYSTAND-WEBHOOK: Attaching delivery to prior order on shared quote via '
+                . $via . ': ' . $order->getIncrementId()
+            );
+            return true;
+        }
+
+        $this->ignoredForeignOrder = $order;
+        $this->quoteAccess->reportForeignOrder($quote, $order, 'webhook ' . $via);
+        return false;
     }
 
     /**
@@ -1083,6 +1214,10 @@ class Paystand extends \Magento\Framework\App\Action\Action
         $quoteId = $quote ? (int)$quote->getId() : 0;
         if ($quoteId <= 0) {
             return null;
+        }
+
+        if ($this->ignoredForeignOrder && !$this->paymentPostdatesOrder($json, $this->ignoredForeignOrder)) {
+            return $this->refuseForeignRescue($quoteId);
         }
 
         // Only a status that newOrderStatus() maps to STATE_PROCESSING creates an order. The
@@ -1598,20 +1733,7 @@ class Paystand extends \Magento\Framework\App\Action\Action
      */
     protected function resolveQuoteCustomerEmail($quote)
     {
-        if ($quote->getCustomerEmail()) {
-            return $quote->getCustomerEmail();
-        }
-
-        $billing = $quote->getBillingAddress();
-        if ($billing && $billing->getEmail()) {
-            return $billing->getEmail();
-        }
-
-        $shipping = $quote->getShippingAddress();
-        if ($shipping && $shipping->getEmail()) {
-            return $shipping->getEmail();
-        }
-
-        return null;
+        $email = $this->quoteAccess->resolveQuoteCustomerEmail($quote);
+        return $email !== '' ? $email : null;
     }
 }

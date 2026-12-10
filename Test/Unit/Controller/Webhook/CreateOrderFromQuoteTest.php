@@ -11,6 +11,8 @@ use PHPUnit\Framework\MockObject\MockObject;
 use Psr\Log\LoggerInterface;
 use Magento\Framework\App\Config\ScopeConfigInterface;
 use Magento\Framework\HTTP\Client\Curl;
+use Magento\Framework\HTTP\Client\CurlFactory;
+use PayStand\PayStandMagento\Model\PaystandPaymentReader;
 use Magento\Framework\Lock\LockManagerInterface;
 use Magento\Framework\ObjectManagerInterface;
 use Magento\Quote\Api\CartManagementInterface;
@@ -83,6 +85,122 @@ class CreateOrderFromQuoteTest extends TestCase
         $this->set('cartRepository',   $this->cartRepositoryMock);
         $this->set('cartManagement',   $this->cartManagementMock);
         $this->set('_orderRepository', $this->orderRepositoryMock);
+        $quoteAccess = $this->getMockBuilder(\PayStand\PayStandMagento\Helper\QuoteAccess::class)
+            ->disableOriginalConstructor()
+            ->getMock();
+        $quoteAccess->method('resolveQuoteCustomerEmail')->willReturnCallback(function ($quote) {
+            $email = strtolower(trim((string)$quote->getCustomerEmail()));
+            if ($email !== '') {
+                return $email;
+            }
+            $billing = $quote->getBillingAddress();
+            if ($billing) {
+                $email = strtolower(trim((string)$billing->getEmail()));
+                if ($email !== '') {
+                    return $email;
+                }
+            }
+            $shipping = $quote->getShippingAddress();
+            if ($shipping) {
+                return strtolower(trim((string)$shipping->getEmail()));
+            }
+            return '';
+        });
+        $quoteAccess->method('orderBelongsToQuote')->willReturn(true);
+        $this->set('quoteAccess', $quoteAccess);
+    }
+
+    public function testCreateOrderFromQuoteRefusesPaymentOlderThanForeignOrder(): void
+    {
+        $this->set('ignoredForeignOrder', $this->buildDatedOrder(7, 'W001402385', '2026-11-23 16:40:16'));
+        $this->cartManagementMock->expects($this->never())->method('placeOrder');
+
+        $result = $this->invoke($this->buildInitialQuote(42), 'posted', 'pay-foreign', '2026-11-20T10:00:00.000Z');
+
+        $this->assertNull($result);
+        $this->assertSame(
+            'payment predates a foreign order on shared quote_id',
+            $this->read('lastRescueFailure')['message']
+        );
+    }
+
+    public function testCreateOrderFromQuoteRefusesUndatedPaymentAfterForeignOrder(): void
+    {
+        $this->set('ignoredForeignOrder', $this->buildDatedOrder(7, 'W001402385', '2026-11-23 16:40:16'));
+        $this->cartManagementMock->expects($this->never())->method('placeOrder');
+
+        $this->assertNull($this->invoke($this->buildInitialQuote(42), 'posted', 'pay-foreign'));
+    }
+
+    /**
+     * @dataProvider paymentPostdatesOrderProvider
+     */
+    public function testPaymentPostdatesOrder(string $paymentCreated, string $orderCreated, bool $expected): void
+    {
+        $json = json_decode(json_encode(['resource' => ['created' => $paymentCreated]]));
+        $order = $this->buildDatedOrder(7, 'W001402385', $orderCreated);
+        $method = new \ReflectionMethod(Paystand::class, 'paymentPostdatesOrder');
+        $method->setAccessible(true);
+
+        $this->assertSame($expected, $method->invoke($this->controller, $json, $order));
+    }
+
+    public static function paymentPostdatesOrderProvider(): array
+    {
+        return [
+            'payment after order'  => ['2026-12-07T18:00:00.000Z', '2026-11-23 16:40:16', true],
+            'payment before order' => ['2026-11-20T10:00:00.000Z', '2026-11-23 16:40:16', false],
+            'no payment date'      => ['', '2026-11-23 16:40:16', false],
+            'no order date'        => ['2026-12-07T18:00:00.000Z', '', false],
+        ];
+    }
+
+    public function testAcceptFoundOrderKeepsPriorOrderWhenPaymentAlreadySettled(): void
+    {
+        $quote = $this->buildInitialQuote(42);
+        $order = $this->buildOrder(7, 'W001402385');
+
+        $quoteAccess = $this->getMockBuilder(\PayStand\PayStandMagento\Helper\QuoteAccess::class)
+            ->disableOriginalConstructor()
+            ->getMock();
+        $quoteAccess->method('orderBelongsToQuote')->willReturn(false);
+        $quoteAccess->method('orderCarriesPaymentId')->with($order, 'pay-prior')->willReturn(true);
+        $quoteAccess->expects($this->once())
+            ->method('reportForeignOrder')
+            ->with($quote, $order, 'webhook quote ID prior payment');
+        $this->set('quoteAccess', $quoteAccess);
+        $this->set('currentDeliveryPaymentId', 'pay-prior');
+        $this->set('ignoredForeignOrder', null);
+
+        $method = new \ReflectionMethod(Paystand::class, 'acceptFoundOrder');
+        $method->setAccessible(true);
+
+        $this->assertTrue($method->invoke($this->controller, $order, $quote, 'quote ID'));
+        $this->assertNull($this->read('ignoredForeignOrder'));
+    }
+
+    public function testAcceptFoundOrderIgnoresForeignOrderWithoutMatchingPayment(): void
+    {
+        $quote = $this->buildInitialQuote(42);
+        $order = $this->buildOrder(7, 'W001402385');
+
+        $quoteAccess = $this->getMockBuilder(\PayStand\PayStandMagento\Helper\QuoteAccess::class)
+            ->disableOriginalConstructor()
+            ->getMock();
+        $quoteAccess->method('orderBelongsToQuote')->willReturn(false);
+        $quoteAccess->method('orderCarriesPaymentId')->willReturn(false);
+        $quoteAccess->expects($this->once())
+            ->method('reportForeignOrder')
+            ->with($quote, $order, 'webhook quote ID');
+        $this->set('quoteAccess', $quoteAccess);
+        $this->set('currentDeliveryPaymentId', 'pay-other');
+        $this->set('ignoredForeignOrder', null);
+
+        $method = new \ReflectionMethod(Paystand::class, 'acceptFoundOrder');
+        $method->setAccessible(true);
+
+        $this->assertFalse($method->invoke($this->controller, $order, $quote, 'quote ID'));
+        $this->assertSame($order, $this->read('ignoredForeignOrder'));
     }
 
     /**
@@ -800,7 +918,7 @@ class CreateOrderFromQuoteTest extends TestCase
                     && $headers['x-customer-id'] === 'cust-1';
             }
         ));
-        $curl->expects($this->once())->method('setTimeout')->with(Paystand::PAYMENT_STATUS_TIMEOUT_SECONDS);
+        $curl->expects($this->once())->method('setTimeout')->with(PaystandPaymentReader::TIMEOUT_SECONDS);
         $curl->expects($this->once())->method('get')->with('https://api.paystand.com/v3/payments/pay-1');
 
         $this->assertSame('failed', $this->readStatus($curl, 'pay-1'));
@@ -879,11 +997,14 @@ class CreateOrderFromQuoteTest extends TestCase
      * @param Quote|MockObject $quote
      * @return Order|null
      */
-    private function invoke($quote, string $status = 'posted', string $paymentId = 'pay-test-123')
+    private function invoke($quote, string $status = 'posted', string $paymentId = 'pay-test-123', string $created = '')
     {
         $resource = ['status' => $status];
         if ($paymentId !== '') {
             $resource['id'] = $paymentId;
+        }
+        if ($created !== '') {
+            $resource['created'] = $created;
         }
         $json = json_decode(json_encode(['resource' => $resource]));
         $method = new \ReflectionMethod(Paystand::class, 'createOrderFromQuote');
@@ -1327,6 +1448,13 @@ class CreateOrderFromQuoteTest extends TestCase
         return $order;
     }
 
+    private function buildDatedOrder(int $id, string $incrementId, string $createdAt)
+    {
+        $order = $this->buildOrder($id, $incrementId);
+        $order->method('getCreatedAt')->willReturn($createdAt);
+        return $order;
+    }
+
     /**
      * Sets a property on the controller, including inherited private ones.
      *
@@ -1375,26 +1503,32 @@ class CreateOrderFromQuoteTest extends TestCase
             ->onlyMethods(['findOrder'])
             ->getMock();
 
-        $objectManager = $this->getMockBuilder(ObjectManagerInterface::class)->getMockForAbstractClass();
+        $curlFactory = $this->getMockBuilder(CurlFactory::class)
+            ->disableOriginalConstructor()
+            ->onlyMethods(['create'])
+            ->getMock();
         if ($curl) {
-            $objectManager->method('create')->with(Curl::class)->willReturn($curl);
+            $curlFactory->method('create')->willReturn($curl);
         } else {
-            $objectManager->expects($this->never())->method('create');
+            $curlFactory->expects($this->never())->method('create');
         }
         $scopeConfig = $this->getMockBuilder(ScopeConfigInterface::class)->getMockForAbstractClass();
         $scopeConfig->method('getValue')->willReturnCallback(
             function ($path) use ($sandbox) {
-                if ($path === Paystand::CUSTOMER_ID) {
+                if ($path === PaystandPaymentReader::CUSTOMER_ID) {
                     return 'cust-1';
                 }
-                if ($path === Paystand::USE_SANDBOX) {
+                if ($path === PaystandPaymentReader::USE_SANDBOX) {
                     return $sandbox ? '1' : '0';
                 }
                 return null;
             }
         );
-        $this->set('_objectManager', $objectManager);
-        $this->set('scopeConfig', $scopeConfig);
+        $this->set('paymentReader', new PaystandPaymentReader(
+            $scopeConfig,
+            $curlFactory,
+            $this->getMockBuilder(\Psr\Log\LoggerInterface::class)->getMockForAbstractClass()
+        ));
         $this->set('paystandAccessToken', $token);
         $this->set(
             '_logger',
